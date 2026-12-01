@@ -537,7 +537,7 @@ unsafe fn sha256_8way_avx2(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
                 // SAFETY: 栈数组 `lanes[r]` 为 32 B 有效内存。
                 unsafe { _mm256_storeu_si256(lanes[r].as_mut_ptr() as *mut __m256i, st[r]) };
             }
-            for j in 0..count {
+            for (j, dst) in out.iter_mut().enumerate().take(count) {
                 if (finishing & (1u8 << j)) != 0 {
                     let digest_words = [
                         lanes[0][j],
@@ -549,7 +549,7 @@ unsafe fn sha256_8way_avx2(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
                         lanes[6][j],
                         lanes[7][j],
                     ];
-                    out[j] = state_to_bytes(&digest_words);
+                    *dst = state_to_bytes(&digest_words);
                 }
             }
         }
@@ -684,7 +684,7 @@ unsafe fn sha256_4way_sse2(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
                 // SAFETY: 栈数组 16 B 有效。
                 unsafe { _mm_storeu_si128(lanes[r].as_mut_ptr() as *mut __m128i, st[r]) };
             }
-            for j in 0..count {
+            for (j, dst) in out.iter_mut().enumerate().take(count) {
                 if (finishing & (1u8 << j)) != 0 {
                     let words = [
                         lanes[0][j],
@@ -696,7 +696,7 @@ unsafe fn sha256_4way_sse2(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
                         lanes[6][j],
                         lanes[7][j],
                     ];
-                    out[j] = state_to_bytes(&words);
+                    *dst = state_to_bytes(&words);
                 }
             }
         }
@@ -1009,7 +1009,7 @@ unsafe fn sha256_4way_neon(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
                 // SAFETY: 栈数组有效。
                 unsafe { vst1q_u32(lanes[r].as_mut_ptr(), st[r]) };
             }
-            for j in 0..count {
+            for (j, dst) in out.iter_mut().enumerate().take(count) {
                 if (finishing & (1u8 << j)) != 0 {
                     let words = [
                         lanes[0][j],
@@ -1021,7 +1021,7 @@ unsafe fn sha256_4way_neon(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
                         lanes[6][j],
                         lanes[7][j],
                     ];
-                    out[j] = state_to_bytes(&words);
+                    *dst = state_to_bytes(&words);
                 }
             }
         }
