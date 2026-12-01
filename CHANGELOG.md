@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.1 - 2026-12-01
+
+- **SQLite, XLSX, XML, Text & ZIP correctness fixes (`src/sqlite/mod.rs`, `src/xlsx/sheet.rs`, `src/xml.rs`, `src/text.rs`, `src/zip.rs`)**:
+  - Restore Markdown escaping (`\<blob N bytes\>`) for streaming rowid SQLite BLOB cells (matching `0.1.1` and `WITHOUT ROWID`), replace unchecked `u64 as usize` casts with `usize::try_from`, and add `HashSet<u32>` overflow backing to `PageSet` for databases exceeding `2^20` pages.
+  - Eliminate XLSX integer overflow/underflow panics and truncation on hostile inputs: bound `cell_ref` row parsing against `u64` overflow/wraparound, saturate implicit `row + 1` / `col + 1` increments at `u32::MAX`, reject inverted `<col min > max>` hidden-column ranges and saturate hidden-span sums, clamp `max_columns > u32::MAX` instead of truncating to `0`, check `owned_text` / `SharedStrings` `u32` offsets with `Error::TooLarge`, and guard sheet column-span width/cursor arithmetic.
+  - Fix `xml::Reader::try_fast_xlsx` divergence against `Reader::next()` on duplicate `<row hidden="...">` attributes (first-wins) and non-ASCII / vertical-tab / form-feed attribute whitespace (fall back to general parser).
+  - Restore original (pre-clip) line count in `Converted::parts` for budget-truncated `Format::Fenced` documents (matching `0.1.1` and `Format::Text`).
+  - Guard `Zip` open-addressed slot indices against `EMPTY_SLOT` (`u32::MAX`) and preserve first-entry-wins lookup precedence when an earlier non-ASCII entry case-folds to an ASCII key.
+- **Memory-safety & RFC 1951 / SIMD hardening (`src/md.rs`, `src/hw/inflate.rs`, `src/hw/sha256.rs`, `src/hw/utf8.rs`)**:
+  - Replace unchecked `as u32` casts in `md::Grid` with checked `u32::try_from` guards, checked rendering byte-size arithmetic, and row/cell-derived `used_text` bounds so raw-pointer rendering remains sound even under custom `> 4 GiB` limits.
+  - Reject incomplete RFC 1951 dynamic-block precode Huffman trees (`left > 0`) in `hw::inflate::build_precode_table` to match RFC 1951 / `zlib` / `miniz_oxide`.
+  - Use disjoint `scratch.iter_mut()` slices in 8-way AVX2 / 4-way SSE2 / 4-way NEON SHA-256 tail padding for clean aliasing, fix the broken `rustdoc` private intra-doc link to `hw` in `src/lib.rs`, and expand test coverage (Intel SDM SHA-NI software-emulation test, exhaustive 2-byte UTF-8 boundary probes, RFC 1951 Fibonacci 15-bit & 5,000-round differential mutation fuzz vs `miniz_oxide`, jagged `Grid::render_bounded` exhaustive boundary checks, and hostile XLSX/SQLite/ZIP/fenced-text regressions; 185 unit tests under default features).
+
 ## 0.2.0 - 2026-12-01
 
 - **Hardware-Adaptive Acceleration (`src/hw/`)**: Lifted `#![cfg_attr(not(test), forbid(unsafe_code))]` to `#![deny(unsafe_op_in_unsafe_fn)]` with documented `// SAFETY:` invariants, lock-free `AtomicU8` runtime ISA dispatch (x86-64 AVX2/SSE4.1/SSSE3/SSE2/PCLMULQDQ/SHA-NI and AArch64 NEON/CRC32/SHA2), bit-exact portable scalar fallbacks, and Linux `PROT_NONE` MMU guard-page zero-overread tests (`src/hw/mod.rs`, `tests/safety.rs`).

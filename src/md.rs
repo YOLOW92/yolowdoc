@@ -316,12 +316,17 @@ fn escape_into_from(out: &mut String, s: &str, first: usize) {
 }
 
 /// 连续存放的表格：各单元格整理好的文字按行顺序写在同一个缓冲区里，另记每格、每行的结束位置。
-/// 索引采用 `u32` 紧凑存储，相比 `usize` 节省 50% 索引带宽与 L2/L3 缓存占用。
+/// 索引采用 `u32` 紧凑存储（带运行时越界保护，避免自定义超大配额下静默回绕），相比 `usize` 节省 50% 索引带宽。
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Grid {
     text: String,
     cell_ends: Vec<u32>,
     row_ends: Vec<u32>,
+}
+
+#[inline(always)]
+fn grid_idx_u32(n: usize) -> u32 {
+    u32::try_from(n).expect("markdown table exceeds 4 GiB or 4G cells")
 }
 
 impl Grid {
@@ -337,34 +342,40 @@ impl Grid {
     #[inline]
     pub(crate) fn push_cell(&mut self, escaped: &str) {
         cell_into(&mut self.text, escaped);
-        self.cell_ends.push(self.text.len() as u32);
+        self.cell_ends.push(grid_idx_u32(self.text.len()));
     }
 
     /// 融合单遍转义并归一化原始文字后追加一格（等价于 `push_cell(&escape(raw))`）。
     #[inline]
     pub(crate) fn push_escaped_cell(&mut self, raw: &str) {
         escape_cell_into(&mut self.text, raw);
-        self.cell_ends.push(self.text.len() as u32);
+        self.cell_ends.push(grid_idx_u32(self.text.len()));
     }
 
     /// 追加已预归一化或经恒等条件证实无需修改的文字（零扫描直拷）。
     #[inline(always)]
     pub(crate) fn push_raw_cell(&mut self, prenormalized: &str) {
         self.text.push_str(prenormalized);
-        self.cell_ends.push(self.text.len() as u32);
+        self.cell_ends.push(grid_idx_u32(self.text.len()));
     }
 
     /// 批量追加 `n` 个空单元格。
     #[inline]
     pub(crate) fn push_empty_cells(&mut self, n: usize) {
-        let end = self.text.len() as u32;
-        self.cell_ends.resize(self.cell_ends.len() + n, end);
+        let end = grid_idx_u32(self.text.len());
+        let new_len = self
+            .cell_ends
+            .len()
+            .checked_add(n)
+            .expect("markdown table cell count overflow");
+        let _ = grid_idx_u32(new_len);
+        self.cell_ends.resize(new_len, end);
     }
 
     /// 结束当前行。
     #[inline(always)]
     pub(crate) fn end_row(&mut self) {
-        self.row_ends.push(self.cell_ends.len() as u32);
+        self.row_ends.push(grid_idx_u32(self.cell_ends.len()));
     }
 
     #[inline(always)]
@@ -450,9 +461,26 @@ impl Grid {
             }
             prev_re = re;
         }
-        let sep_bytes = 2 + cols * 6;
-        let per_row_overhead = 1 + cols * 3;
-        let full_bytes = self.text.len() + rows * per_row_overhead + sep_bytes + (rows - 1);
+        let sep_bytes = cols
+            .checked_mul(6)
+            .and_then(|v| v.checked_add(2))
+            .expect("markdown table width overflow");
+        let per_row_overhead = cols
+            .checked_mul(3)
+            .and_then(|v| v.checked_add(1))
+            .expect("markdown table width overflow");
+        let used_text = self
+            .row_ends
+            .last()
+            .copied()
+            .and_then(|re| re.checked_sub(1))
+            .map_or(0, |last_cell| self.cell_ends[last_cell as usize] as usize);
+        let full_bytes = rows
+            .checked_mul(per_row_overhead)
+            .and_then(|v| v.checked_add(used_text))
+            .and_then(|v| v.checked_add(sep_bytes))
+            .and_then(|v| v.checked_add(rows - 1))
+            .expect("markdown table size overflow");
         if full_bytes <= max_bytes {
             let mut out = String::with_capacity(full_bytes + 1);
             self.render_rows_into(&mut out, rows, cols, full_bytes);
@@ -472,10 +500,13 @@ impl Grid {
             };
             let row_text = text_end - prev_text;
             let row_len = per_row_overhead
-                + row_text
-                + if r == 0 { sep_bytes } else { 0 }
-                + usize::from(r + 1 < rows);
-            acc += row_len;
+                .checked_add(row_text)
+                .and_then(|v| v.checked_add(if r == 0 { sep_bytes } else { 0 }))
+                .and_then(|v| v.checked_add(usize::from(r + 1 < rows)))
+                .expect("markdown table size overflow");
+            acc = acc
+                .checked_add(row_len)
+                .expect("markdown table size overflow");
             emit_rows = r + 1;
             prev_text = text_end;
             if acc > max_bytes {
@@ -506,9 +537,26 @@ impl Grid {
             }
             prev_re = re;
         }
-        let sep_bytes = 2 + cols * 6;
-        let per_row_overhead = 1 + cols * 3;
-        let exact_bytes = self.text.len() + rows * per_row_overhead + sep_bytes + (rows - 1);
+        let sep_bytes = cols
+            .checked_mul(6)
+            .and_then(|v| v.checked_add(2))
+            .expect("markdown table width overflow");
+        let per_row_overhead = cols
+            .checked_mul(3)
+            .and_then(|v| v.checked_add(1))
+            .expect("markdown table width overflow");
+        let used_text = self
+            .row_ends
+            .last()
+            .copied()
+            .and_then(|re| re.checked_sub(1))
+            .map_or(0, |last_cell| self.cell_ends[last_cell as usize] as usize);
+        let exact_bytes = rows
+            .checked_mul(per_row_overhead)
+            .and_then(|v| v.checked_add(used_text))
+            .and_then(|v| v.checked_add(sep_bytes))
+            .and_then(|v| v.checked_add(rows - 1))
+            .expect("markdown table size overflow");
         self.render_rows_into(out, rows, cols, exact_bytes);
     }
 
@@ -893,6 +941,25 @@ pub(crate) mod tests {
         g.truncate_rows(2);
         assert_eq!(g.render(), render(&[Block::Table(rows[..2].to_vec())]));
         assert_eq!(g.rows(), 2);
+
+        // 参差表 + 0 格空行在全部截断边界与全量渲染后裁剪按位一致
+        let mut jag = Grid::default();
+        jag.push_cell("a");
+        jag.end_row();
+        jag.end_row();
+        jag.push_cell("x");
+        jag.push_cell("y");
+        jag.push_cell("z");
+        jag.end_row();
+        let full = jag.render();
+        for cap in 0..=full.len() + 2 {
+            let mut got = jag.render_bounded(cap);
+            let mut want = full.clone();
+            assert_eq!(got.len() > cap, want.len() > cap, "cap={cap}");
+            crate::budget::truncate(&mut got, cap);
+            crate::budget::truncate(&mut want, cap);
+            assert_eq!(got, want, "cap={cap}");
+        }
     }
 
     #[test]

@@ -22,10 +22,12 @@ pub(crate) const MAGIC: &[u8] = b"SQLite format 3\0";
 const MAX_PAYLOAD: usize = 64 << 20;
 const MAX_DEPTH: usize = 32;
 
-/// 紧凑页号去重位图（页号落在文件有效页数内时 O(1) 零哈希检测）。
+/// 紧凑页号去重位图（页号落在文件有效页数内时 O(1) 零哈希检测；超 1M 页的巨型库自动溢出至 `HashSet`）。
 struct PageSet {
     bits: Vec<u64>,
     max_pages: usize,
+    total_pages: usize,
+    overflow: Option<HashSet<u32>>,
 }
 
 impl PageSet {
@@ -34,14 +36,19 @@ impl PageSet {
         Self {
             bits: vec![0u64; (cap + 64) / 64],
             max_pages: cap,
+            total_pages,
+            overflow: None,
         }
     }
 
     #[inline]
     fn insert(&mut self, page: u32) -> bool {
         let idx = page as usize;
+        if idx == 0 || idx > self.total_pages {
+            return false; // 页号 0 或超出文件实际页数，必定无对应页
+        }
         if idx > self.max_pages {
-            return false; // 超出文件实际页数，必定无对应页
+            return self.overflow.get_or_insert_with(HashSet::new).insert(page);
         }
         let w = idx >> 6;
         let bit = 1u64 << (idx & 63);
@@ -343,12 +350,17 @@ impl<'a> Db<'a> {
                 9 => (Value::Int(1), 0),
                 10 | 11 => (Value::Null, 0),
                 t if t % 2 == 0 => {
-                    let n = ((t - 12) / 2) as usize;
+                    let n = usize::try_from((t - 12) / 2).unwrap_or(usize::MAX);
                     (Value::Blob(n), n)
                 }
                 t => {
-                    let n = ((t - 13) / 2) as usize;
-                    let Some(raw) = pl.get(body..body.saturating_add(n)) else {
+                    let Ok(n) = usize::try_from((t - 13) / 2) else {
+                        break;
+                    };
+                    let Some(end) = body.checked_add(n) else {
+                        break;
+                    };
+                    let Some(raw) = pl.get(body..end) else {
                         break;
                     };
                     (Value::Text(self.text_cow(raw).into_owned()), n)
@@ -389,8 +401,13 @@ impl<'a> Db<'a> {
                     0 | 8 | 9 | 10 | 11 => 0usize,
                     1..=6 => [1usize, 2, 3, 4, 6, 8][t as usize - 1],
                     7 => 8,
-                    t if t % 2 == 0 => ((t - 12) / 2) as usize,
-                    t => ((t - 13) / 2) as usize,
+                    t if t % 2 == 0 => usize::try_from((t - 12) / 2).unwrap_or(usize::MAX),
+                    t => {
+                        let Ok(n) = usize::try_from((t - 13) / 2) else {
+                            break;
+                        };
+                        n
+                    }
                 };
                 if !matches!(t, 0 | 8 | 9 | 10 | 11) && (t < 12 || t % 2 == 1) {
                     let Some(end) = body_probe.checked_add(need) else {
@@ -453,12 +470,13 @@ impl<'a> Db<'a> {
                     grid.push_raw_cell("1");
                 }
                 t if t % 2 == 0 => {
-                    let n = ((t - 12) / 2) as usize;
-                    body = body.saturating_add(n);
+                    let n = (t - 12) / 2;
+                    body = body.saturating_add(usize::try_from(n).unwrap_or(usize::MAX));
                     num_buf.clear();
-                    let _ = write!(num_buf, "<blob {n} bytes>");
-                    unbilled += num_buf.len();
-                    grid.push_cell(num_buf);
+                    let _ = write!(num_buf, "\\<blob {n} bytes\\>");
+                    // 按未转义展示长度记账，与 `Value::Blob(n).display()` 及 `WITHOUT ROWID` 路径一致
+                    unbilled += num_buf.len() - 2;
+                    grid.push_raw_cell(num_buf);
                 }
                 t => {
                     let n = ((t - 13) / 2) as usize;

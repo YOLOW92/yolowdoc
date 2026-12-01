@@ -58,7 +58,7 @@ pub(super) fn read(
     budget: &mut usize,
     warnings: &mut Vec<String>,
 ) -> Result<Grid, Error> {
-    let max_cols = opts.limits.max_columns as u32;
+    let max_cols = u32::try_from(opts.limits.max_columns).unwrap_or(u32::MAX);
     let mut cells: Vec<(u32, u32, CellVal)> =
         Vec::with_capacity((xml.len() / 48).min(*budget).min(1 << 18));
     let mut owned_text = String::with_capacity((xml.len() / 8).min(2 << 20));
@@ -89,7 +89,9 @@ pub(super) fn read(
         ) = if let Some(fast) = r.try_fast_xlsx() {
             match fast {
                 FastXlsx::Row { r: r_attr, hidden } => {
-                    row = r_attr.and_then(parse_u32_fast).unwrap_or(row + 1);
+                    row = r_attr
+                        .and_then(parse_u32_fast)
+                        .unwrap_or_else(|| row.saturating_add(1));
                     col = 0;
                     hidden_row = hidden;
                     if hidden_row {
@@ -116,7 +118,7 @@ pub(super) fn read(
                         _ => CellKind::Num,
                     };
                     let style = s_attr.and_then(parse_u32_fast).unwrap_or(0) as usize;
-                    let (rr, cc) = pos.unwrap_or((row, col + 1));
+                    let (rr, cc) = pos.unwrap_or((row, col.saturating_add(1)));
                     row = rr;
                     col = cc;
                     (rr, cc, kind, style, Cow::Borrowed(v), "")
@@ -164,14 +166,17 @@ pub(super) fn read(
                             _ => {}
                         }
                     }
-                    let (rr, cc) = pos.unwrap_or((row, col + 1));
+                    let (rr, cc) = pos.unwrap_or((row, col.saturating_add(1)));
                     row = rr;
                     col = cc;
                     let v_cow = cell_content_cow(&mut r, &mut inline_buf)?;
                     (rr, cc, kind, style, v_cow, inline_buf.as_str())
                 }
                 "row" => {
-                    row = a.get_raw("r").and_then(parse_u32_fast).unwrap_or(row + 1);
+                    row = a
+                        .get_raw("r")
+                        .and_then(parse_u32_fast)
+                        .unwrap_or_else(|| row.saturating_add(1));
                     col = 0;
                     hidden_row = flag(a.get_raw("hidden"));
                     if hidden_row {
@@ -185,9 +190,10 @@ pub(super) fn read(
                 "col" => {
                     if flag(a.get("hidden").as_deref())
                         && let (Some(lo), Some(hi)) = (
-                            a.get("min").and_then(|v| v.parse().ok()),
-                            a.get("max").and_then(|v| v.parse().ok()),
+                            a.get("min").and_then(|v| v.parse::<u32>().ok()),
+                            a.get("max").and_then(|v| v.parse::<u32>().ok()),
                         )
+                        && lo <= hi
                     {
                         hidden_cols.push((lo, hi));
                     }
@@ -228,9 +234,11 @@ pub(super) fn read(
                 if inline_str.trim().is_empty() {
                     continue;
                 }
-                let start = owned_text.len() as u32;
+                let start = u32::try_from(owned_text.len())
+                    .map_err(|_| Error::TooLarge("sheet text buffer"))?;
                 owned_text.push_str(inline_str);
-                let end = owned_text.len() as u32;
+                let end = u32::try_from(owned_text.len())
+                    .map_err(|_| Error::TooLarge("sheet text buffer"))?;
                 let n = (end - start) as usize;
                 (CellVal::Range(start, end), n, n)
             }
@@ -243,9 +251,11 @@ pub(super) fn read(
                 if v_cow.trim().is_empty() {
                     continue;
                 }
-                let start = owned_text.len() as u32;
+                let start = u32::try_from(owned_text.len())
+                    .map_err(|_| Error::TooLarge("sheet text buffer"))?;
                 owned_text.push_str(&v_cow);
-                let end = owned_text.len() as u32;
+                let end = u32::try_from(owned_text.len())
+                    .map_err(|_| Error::TooLarge("sheet text buffer"))?;
                 let n = (end - start) as usize;
                 (CellVal::Range(start, end), n, n)
             }
@@ -264,10 +274,12 @@ pub(super) fn read(
                     continue;
                 }
                 let n = end - start;
+                let s32 = u32::try_from(start).map_err(|_| Error::TooLarge("sheet text buffer"))?;
+                let e32 = u32::try_from(end).map_err(|_| Error::TooLarge("sheet text buffer"))?;
                 let cv = if plain {
-                    CellVal::PlainRange(start as u32, end as u32)
+                    CellVal::PlainRange(s32, e32)
                 } else {
-                    CellVal::Range(start as u32, end as u32)
+                    CellVal::Range(s32, e32)
                 };
                 (cv, n, n)
             }
@@ -315,10 +327,13 @@ pub(super) fn read(
         for c in &mut cells {
             let shift: u32 = hidden_cols
                 .iter()
-                .map(|&(lo, hi)| if hi < c.1 { hi - lo + 1 } else { 0 })
-                .sum();
-            c.1 -= shift.min(c.1 - 1);
-            c.0 -= hidden_rows.partition_point(|&r| r < c.0) as u32;
+                .filter(|&&(lo, hi)| lo <= hi && hi < c.1)
+                .fold(0u32, |acc, &(lo, hi)| {
+                    acc.saturating_add(hi.saturating_sub(lo).saturating_add(1))
+                });
+            c.1 -= shift.min(c.1.saturating_sub(1));
+            c.0 =
+                c.0.saturating_sub(hidden_rows.partition_point(|&r| r < c.0) as u32);
             if c.1 < c0 {
                 c0 = c.1;
             }
@@ -328,7 +343,12 @@ pub(super) fn read(
         }
         is_sorted = false;
     }
-    let width = (c1 - c0 + 1) as usize;
+    let Some(width) = (c1 - c0)
+        .checked_add(1)
+        .and_then(|w| usize::try_from(w).ok())
+    else {
+        return Err(Error::TooLarge("sheet column span"));
+    };
     if !is_sorted {
         cells.sort_by_key(|c| (c.0, c.1));
     }
@@ -347,7 +367,7 @@ pub(super) fn read(
             row_end += 1;
         }
         if grid.rows() > 0 {
-            let gap = rr - last_row - 1;
+            let gap = rr.saturating_sub(last_row).saturating_sub(1);
             if gap > MAX_EMPTY_RUN {
                 skipped += u64::from(gap);
             } else {
@@ -367,15 +387,16 @@ pub(super) fn read(
             break;
         }
         *budget -= width;
-        let mut cur_c = c0;
+        let mut cur_c = u64::from(c0);
         let mut j = idx;
         while j < row_end {
             let cc = cells[j].1;
             while j + 1 < row_end && cells[j + 1].1 == cc {
                 j += 1;
             }
-            if cur_c < cc {
-                grid.push_empty_cells((cc - cur_c) as usize);
+            let cc64 = u64::from(cc);
+            if cur_c < cc64 {
+                grid.push_empty_cells((cc64 - cur_c) as usize);
             }
             match cells[j].2 {
                 CellVal::Shared(i) => grid.push_raw_cell(book.shared.cell_str(i)),
@@ -386,11 +407,12 @@ pub(super) fn read(
                 CellVal::Bool(true) => grid.push_raw_cell("TRUE"),
                 CellVal::Bool(false) => grid.push_raw_cell("FALSE"),
             }
-            cur_c = cc + 1;
+            cur_c = cc64 + 1;
             j += 1;
         }
-        if cur_c <= c1 {
-            grid.push_empty_cells((c1 - cur_c + 1) as usize);
+        let c1_64 = u64::from(c1);
+        if cur_c <= c1_64 {
+            grid.push_empty_cells((c1_64 - cur_c + 1) as usize);
         }
         grid.end_row();
         last_row = rr;
@@ -470,8 +492,11 @@ pub(super) fn cell_ref(s: &str) -> Option<(u32, u32)> {
             return None;
         }
         row = row * 10 + u64::from(d);
+        if row > u64::from(u32::MAX) {
+            return None;
+        }
     }
-    Some((u32::try_from(row).ok()?, col))
+    Some((row as u32, col))
 }
 
 #[cfg(test)]
@@ -483,6 +508,10 @@ mod tests {
         assert_eq!(cell_ref("A1"), Some((1, 1)));
         assert_eq!(cell_ref("AB12"), Some((12, 28)));
         assert_eq!(cell_ref("XFD1048576"), Some((1_048_576, 16_384)));
+        assert_eq!(cell_ref("A00000000000000000002"), Some((2, 1)));
+        assert_eq!(cell_ref("A4294967295"), Some((u32::MAX, 1)));
+        assert_eq!(cell_ref("A4294967296"), None);
+        assert_eq!(cell_ref("A9999999999999999999999999"), None);
         assert_eq!(cell_ref("12"), None);
     }
 }

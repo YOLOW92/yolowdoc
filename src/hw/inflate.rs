@@ -498,14 +498,12 @@ fn make_dist_entry(sym: usize, bits: u8) -> u32 {
 fn build_precode_table(lens: &[u8; 19], table: &mut [u16; 128]) -> bool {
     let mut bl_count = [0u16; 8];
     let mut max_len = 0usize;
-    let mut total_syms = 0usize;
     for &l in lens {
         if l > 7 {
             return false;
         }
         if l != 0 {
             bl_count[l as usize] += 1;
-            total_syms += 1;
             if l as usize > max_len {
                 max_len = l as usize;
             }
@@ -521,7 +519,9 @@ fn build_precode_table(lens: &[u8; 19], table: &mut [u16; 128]) -> bool {
             return false;
         }
     }
-    if left > 0 && !(total_syms == 1 && max_len == 1) {
+    // RFC 1951 / zlib：码长（precode）哈夫曼树必须完全满足 Kraft 等式（不存在合法单符号码长树，
+    // 因 257..=286 中无 2 的幂，所有符号不可能共享同一非零码长）
+    if left > 0 {
         return false;
     }
 
@@ -1130,6 +1130,92 @@ mod tests {
         let good = miniz_oxide::deflate::compress_to_vec(samples.last().unwrap(), 6);
         for cut in 0..good.len().min(300) {
             let _ = inflate_raw(&good[..cut], 1 << 20, 0);
+        }
+
+        // 不完整单符号 precode 表必须按 RFC 1951 / zlib 拒绝
+        let mut bad_pre = [0u8; 19];
+        bad_pre[0] = 1;
+        let mut pre_tab = [0u16; 128];
+        assert!(!build_precode_table(&bad_pre, &mut pre_tab));
+
+        // 短偏移 dist=1..=32 全覆盖 + Fibonacci 15-bit 深哈夫曼树 + 混合多块 + 差分变异测试
+        for dist in 1..=32usize {
+            let mut plain: Vec<u8> = (0..dist)
+                .map(|i| (b'A' + (i % 26) as u8) ^ i as u8)
+                .collect();
+            for _ in 0..600 {
+                let b = plain[plain.len() - dist];
+                plain.push(b);
+            }
+            let comp = miniz_oxide::deflate::compress_to_vec(&plain, 6);
+            assert_eq!(
+                inflate_raw(&comp, plain.len(), 0).unwrap(),
+                plain,
+                "dist={dist}"
+            );
+        }
+
+        let mut fib = Vec::new();
+        let (mut a, mut b) = (1usize, 1usize);
+        for sym in 0u8..22 {
+            fib.extend(std::iter::repeat_n(sym, a));
+            let c = a + b;
+            a = b;
+            b = c;
+        }
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        for i in (1..fib.len()).rev() {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            fib.swap(i, (rng as usize) % (i + 1));
+        }
+        let fib_comp = miniz_oxide::deflate::compress_to_vec(&fib, 9);
+        assert_eq!(inflate_raw(&fib_comp, fib.len(), 0).unwrap(), fib);
+
+        // 5,000 轮随机变异流与 miniz_oxide 严格差分对拍
+        let seeds = [
+            miniz_oxide::deflate::compress_to_vec(b"hello world hello world hello world", 6),
+            miniz_oxide::deflate::compress_to_vec(&fib[..fib.len().min(4096)], 9),
+            miniz_oxide::deflate::compress_to_vec(&b"abcde".repeat(200), 6),
+        ];
+        for iter in 0..5_000usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let mut buf = seeds[(rng as usize) % seeds.len()].clone();
+            let ops = 1 + ((rng >> 8) as usize % 3);
+            for _ in 0..ops {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                if buf.is_empty() {
+                    break;
+                }
+                match rng & 3 {
+                    0 => {
+                        let p = (rng as usize >> 2) % buf.len();
+                        buf[p] ^= (rng >> 24) as u8;
+                    }
+                    1 => {
+                        let p = (rng as usize >> 2) % buf.len();
+                        buf.truncate(p);
+                    }
+                    2 => {
+                        let p = (rng as usize >> 2) % buf.len();
+                        buf.insert(p, (rng >> 24) as u8);
+                    }
+                    _ => buf.push((rng >> 24) as u8),
+                }
+            }
+            let r_ref = miniz_oxide::inflate::decompress_to_vec_with_limit(&buf, 8192);
+            let r_got = inflate_raw(&buf, 8192, 0);
+            match (&r_ref, &r_got) {
+                (Ok(x), Ok(y)) => assert_eq!(x, y, "iter {iter}"),
+                (Ok(_), Err(e)) => panic!("iter {iter}: miniz ok, hw::inflate err={e:?}"),
+                (Err(e), Ok(_)) => panic!("iter {iter}: miniz err={:?}, hw::inflate ok", e.status),
+                (Err(_), Err(_)) => {}
+            }
         }
     }
 }

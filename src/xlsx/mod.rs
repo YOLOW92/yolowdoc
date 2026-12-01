@@ -240,13 +240,13 @@ fn shared_strings(xml: &str) -> Result<SharedStrings, Error> {
                 Tok::Text(_) => {}
             }
         }
-        let raw_len = raw_buf.len() as u32;
+        let raw_len = u32::try_from(raw_buf.len()).unwrap_or(u32::MAX);
         let non_empty = !raw_buf.trim().is_empty();
-        let start = text.len() as u32;
+        let start = u32::try_from(text.len()).map_err(|_| Error::TooLarge("shared strings"))?;
         if non_empty {
             cell_into(&mut text, &raw_buf);
         }
-        let end = text.len() as u32;
+        let end = u32::try_from(text.len()).map_err(|_| Error::TooLarge("shared strings"))?;
         entries.push((start, end, raw_len, non_empty));
     }
     Ok(SharedStrings { text, entries })
@@ -500,6 +500,81 @@ mod tests {
                 numfmt::general_into(raw.parse::<f64>().unwrap(), &mut ref_out);
                 assert_eq!(fast, ref_out, "random mismatch on {raw:?}");
             }
+        }
+    }
+
+    #[test]
+    fn hostile_coords_hidden_cols_and_fast_row_attrs_never_panic_or_diverge() {
+        // 1. row=u32::MAX 后跟无 r 属性行 + 25 位超大行号引用不溢出
+        let s1 = r#"<row r="4294967295"><c r="B4294967295"><v>1</v></c></row><row><c r="A9999999999999999999999999"><v>2</v></c></row>"#;
+        let z1 = xlsx(&[("S", s1)], "", "<styleSheet/>");
+        let zip1 = Zip::open(&z1, &crate::Limits::default()).unwrap();
+        let got1 = convert(&zip1, &Options::default()).unwrap();
+        assert!(got1.markdown.contains("| 2 | 1 |"), "{}", got1.markdown);
+
+        // 2. 畸形隐藏列（min > max 与多个巨型范围求和）不下溢也不上溢
+        let s2 = r#"<cols><col min="10" max="5" hidden="1"/><col min="0" max="10" hidden="1"/><col min="0" max="4294967294" hidden="1"/></cols><row r="1"><c r="Z1"><v>7</v></c></row>"#;
+        let z2 = xlsx(&[("S", s2)], "", "<styleSheet/>");
+        let zip2 = Zip::open(&z2, &crate::Limits::default()).unwrap();
+        assert!(convert(&zip2, &Options::default()).is_ok());
+
+        // 3. try_fast_xlsx 对重复 hidden 属性（首次生效）及 Unicode 空白属性与慢路径完全一致
+        let fast_dup = r#"<row r="1" hidden="0" hidden="1"><c r="A1"><v>42</v></c></row>"#;
+        let slow_dup = r#"<row r="1" x:d="0" hidden="0" hidden="1"><c r="A1"><v>42</v></c></row>"#;
+        assert_eq!(
+            crate::convert(
+                &xlsx(&[("S", fast_dup)], "", "<styleSheet/>"),
+                crate::Format::Xlsx,
+                &Options::default()
+            )
+            .unwrap()
+            .markdown,
+            crate::convert(
+                &xlsx(&[("S", slow_dup)], "", "<styleSheet/>"),
+                crate::Format::Xlsx,
+                &Options::default()
+            )
+            .unwrap()
+            .markdown,
+        );
+
+        let fast_ws = "<row r=\"1\" \u{a0}hidden=\"1\"><c r=\"A1\"><v>42</v></c></row>";
+        let slow_ws = "<row r=\"1\" x:d=\"0\" \u{a0}hidden=\"1\"><c r=\"A1\"><v>42</v></c></row>";
+        assert_eq!(
+            crate::convert(
+                &xlsx(&[("S", fast_ws)], "", "<styleSheet/>"),
+                crate::Format::Xlsx,
+                &Options::default()
+            )
+            .unwrap()
+            .markdown,
+            crate::convert(
+                &xlsx(&[("S", slow_ws)], "", "<styleSheet/>"),
+                crate::Format::Xlsx,
+                &Options::default()
+            )
+            .unwrap()
+            .markdown,
+        );
+
+        // 4. max_columns > u32::MAX 不截断为 0
+        if usize::BITS >= 64 {
+            let mut opts = Options::default();
+            opts.limits.max_columns = 1usize << 32;
+            let got = crate::convert(
+                &xlsx(
+                    &[(
+                        "S",
+                        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row>"#,
+                    )],
+                    "",
+                    "<styleSheet/>",
+                ),
+                crate::Format::Xlsx,
+                &opts,
+            )
+            .unwrap();
+            assert!(got.markdown.contains("| 1 | 2 |"), "{}", got.markdown);
         }
     }
 }

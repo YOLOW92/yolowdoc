@@ -461,7 +461,16 @@ impl<'a> Reader<'a> {
                 while q < len
                     && !matches!(
                         b[q],
-                        b'=' | b':' | b'>' | b'<' | b' ' | b'\t' | b'\n' | b'\r'
+                        b'=' | b':'
+                            | b'>'
+                            | b'<'
+                            | b' '
+                            | b'\t'
+                            | b'\n'
+                            | b'\r'
+                            | 0x0b
+                            | 0x0c
+                            | 0x80..=0xFF
                     )
                 {
                     q += 1;
@@ -546,6 +555,7 @@ impl<'a> Reader<'a> {
             }
             let mut q = p + 4;
             let mut attr_r = None;
+            let mut seen_hidden = false;
             let mut hidden = false;
             loop {
                 while q < len && matches!(b[q], b' ' | b'\t' | b'\n' | b'\r') {
@@ -566,7 +576,16 @@ impl<'a> Reader<'a> {
                 while q < len
                     && !matches!(
                         b[q],
-                        b'=' | b':' | b'>' | b'<' | b' ' | b'\t' | b'\n' | b'\r'
+                        b'=' | b':'
+                            | b'>'
+                            | b'<'
+                            | b' '
+                            | b'\t'
+                            | b'\n'
+                            | b'\r'
+                            | 0x0b
+                            | 0x0c
+                            | 0x80..=0xFF
                     )
                 {
                     q += 1;
@@ -592,7 +611,8 @@ impl<'a> Reader<'a> {
                 q += 1;
                 if k == b"r" && attr_r.is_none() {
                     attr_r = Some(val);
-                } else if k == b"hidden" && !hidden {
+                } else if k == b"hidden" && !seen_hidden {
+                    seen_hidden = true;
                     hidden = matches!(val, "1" | "true");
                 }
             }

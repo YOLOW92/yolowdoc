@@ -1,6 +1,6 @@
 [package]
 name = "yolowdoc"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Pure-Rust, hardware-accelerated documents-to-Markdown library: DOCX, XLSX, XLSB, PPTX, legacy DOC/XLS/PPT, ODF, HWP/HWPX, EPUB, MOBI, RTF, WordPerfect, Email, SQLite, DBF, Archives, CSV and code outlines."

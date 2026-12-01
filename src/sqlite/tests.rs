@@ -138,9 +138,7 @@ fn reads_tables_rowid_alias_and_without_rowid() {
     );
     assert!(
         d.markdown
-            .contains("| 7 | \u{4e2d}\u{6587}\\|a | <blob 3 bytes> |")
-            || d.markdown
-                .contains("| 7 | \u{4e2d}\u{6587}\\|a | \\<blob 3 bytes\\> |"),
+            .contains("| 7 | \u{4e2d}\u{6587}\\|a | \\<blob 3 bytes\\> |"),
         "{}",
         d.markdown
     );
@@ -237,4 +235,13 @@ fn hostile_record_overflow_and_zero_columns_stop_cleanly() {
     let mut many_zero = vec![0x81, 0x40]; // hsize = 192
     many_zero.resize(200, 0);
     assert!(db.record(&many_zero, 64).len() <= 64);
+
+    // PageSet 超过 1M 页上限时溢出至 HashSet 且拒绝页号 0 / 越界页
+    let mut ps = PageSet::new((1 << 20) + 10);
+    assert!(!ps.insert(0));
+    assert!(ps.insert(1));
+    assert!(!ps.insert(1));
+    assert!(ps.insert((1 << 20) + 5));
+    assert!(!ps.insert((1 << 20) + 5));
+    assert!(!ps.insert((1 << 20) + 11));
 }

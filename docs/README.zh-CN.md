@@ -21,7 +21,7 @@
 
 ## 核心特点
 
-- **纯 Rust、零原生 C 依赖与运行时 ISA 硬件加速（`0.2.0`）**：可在标准 Cargo 环境下直接编译（`edition = "2024"`，MSRV `1.89`）。通过无锁 `AtomicU8` 运行时特性分派调用自研 CRC-32（Gopal 等人 PCLMULQDQ / ARMv8 CRC32）、RFC 1951 Inflate（64-bit Variant-4 位缓冲 + 自适应根表规范哈夫曼 + 宽拷贝）、SHA-256（8 轮展开 8 路 AVX2 多缓冲 / SHA-NI / ARMv8 SHA2 / 4 路 SSE2 & NEON）、UTF-8/UTF-16 校验与解码（Keiser–Lemire）以及 2-nibble `vpshufb`/`vqtbl1q_u8` 零假阳性扫描器（Langdale–Lemire），全路径具备标量回退与 `PROT_NONE` 守卫页零越界读验证。
+- **纯 Rust、零原生 C 依赖与运行时 ISA 硬件加速（`0.2+`）**：可在标准 Cargo 环境下直接编译（`edition = "2024"`，MSRV `1.89`）。通过无锁 `AtomicU8` 运行时特性分派调用自研 CRC-32（Gopal 等人 PCLMULQDQ / ARMv8 CRC32）、RFC 1951 Inflate（64-bit Variant-4 位缓冲 + 自适应根表规范哈夫曼 + 宽拷贝）、SHA-256（8 轮展开 8 路 AVX2 多缓冲 / SHA-NI / ARMv8 SHA2 / 4 路 SSE2 & NEON）、UTF-8/UTF-16 校验与解码（Keiser–Lemire）以及 2-nibble `vpshufb`/`vqtbl1q_u8` 零假阳性扫描器（Langdale–Lemire），全路径具备标量回退与 `PROT_NONE` 守卫页零越界读验证。
 - **高吞吐 Office、CSV、SQLite 与媒体流水线**：OOXML 表格与段落字节级 XML 热路径直出与 100% 精确兜底、Matula（1968）定理 `"General"` 数值零解析快路径、双窗口 O(1) CSV 恒等单元格位图分类与受限 `Grid` 渲染、零拷贝 `Zip::read_cow` 与扁平开放寻址 ASCII 目录索引、SQLite 流式直写 `Grid` 解码以及 8 路批量 SHA-256 媒体摘要。
 - **ZIP 完整性与边界防护**：在 `Zip::read()` / `Zip::read_cow()` 阶段执行 ISO-3309 CRC-32 校验并统一归一化前导斜杠与大小写索引；限制畸形循环 OLE DIFAT 链、TNEF/LZFu 预分配大小，并对 SQLite 记录长度做溢出检查。
 - **确定性 BOM 与预解码文本入口**：对文本类格式及 CSV/TSV 自动解码 UTF-8 BOM 与 UTF-16 LE/BE BOM；若调用方已知字符集并提前完成转码，可直接调用 `convert_text()` 和 `convert_csv_text()` 传入 UTF-8 字符串。
@@ -181,7 +181,7 @@ fn run_with_hooks(bytes: &[u8], filename: &str) -> Result<(), Error> {
 
 项目内已建立多层次验证体系：
 
-- **单元测试、安全守卫页与集成测试**：各容器、解析器与硬件内核模块内单元测试（默认 feature 下共 183 项，含对 `miniz_oxide`、`sha2` 与标量基线的差分一致性验证）、Linux MMU `PROT_NONE` 守卫页零越界读测试（[`src/hw/mod.rs`](../src/hw/mod.rs) 与 [`tests/safety.rs`](../tests/safety.rs)）、覆盖公开接口、回调与预算控制的集成测试（[`tests/integration.rs`](../tests/integration.rs)）及文档测试。
+- **单元测试、安全守卫页与集成测试**：各容器、解析器与硬件内核模块内单元测试（默认 feature 下共 185 项，含对 `miniz_oxide`、`sha2` 与标量基线的差分一致性验证）、Linux MMU `PROT_NONE` 守卫页零越界读测试（[`src/hw/mod.rs`](../src/hw/mod.rs) 与 [`tests/safety.rs`](../tests/safety.rs)）、覆盖公开接口、回调与预算控制的集成测试（[`tests/integration.rs`](../tests/integration.rs)）及文档测试。
 - **真实文档语料清单**：[`tests/corpora.tsv`](../tests/corpora.tsv) 记录 **72** 份经 SHA-256 校验的公开真实文档（`20` 份 DOCX、`16` 份 XLSX、`16` 份 PPTX、`16` 份 CSV、`4` 份 EPUB）及其来源 URL、许可证、字节数与运行输出大小快照（其中的 `out_bytes` 与 `warnings` 属于输出记录，不作为人工标注结构准确率）。
 - **内部解析器变异 Fuzz**：[`src/fuzz_tests.rs`](../src/fuzz_tests.rs)（`#[ignore]`）绕过公开入口异常捕获，直接对 24 个内部解析目标执行长度、偏移、压缩与结构变异测试。
 - **微基准与端到端基准**：[`src/bench_internal.rs`](../src/bench_internal.rs)（`#[ignore]`）记录分配次数、累计与峰值堆字节及热点延迟；[`examples/bench.rs`](../examples/bench.rs) 测量完整文档吞吐。

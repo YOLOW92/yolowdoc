@@ -123,6 +123,9 @@ impl<'a> Zip<'a> {
             at = name_at + name_len + extra_len + comment_len;
         }
 
+        if entries.len() >= EMPTY_SLOT as usize {
+            return Err(Error::TooLarge("number of ZIP entries"));
+        }
         // 开放寻址索引（负载因子 <= 0.5）
         let cap = (entries.len().saturating_mul(2))
             .next_power_of_two()
@@ -171,6 +174,7 @@ impl<'a> Zip<'a> {
         if trimmed.is_ascii() {
             let mask = self.slots.len() - 1;
             let mut pos = hash_ascii_ci(trimmed) & mask;
+            let mut found = None;
             loop {
                 let s = self.slots[pos];
                 if s == EMPTY_SLOT {
@@ -182,14 +186,17 @@ impl<'a> Zip<'a> {
                     .trim_start_matches('/')
                     .eq_ignore_ascii_case(trimmed)
                 {
-                    return Some(idx);
+                    found = Some(idx);
+                    break;
                 }
                 pos = (pos + 1) & mask;
             }
-            if let Some(umap) = &self.unicode_map {
-                return umap.get(&trimmed.to_ascii_lowercase()).copied();
+            if let Some(umap) = &self.unicode_map
+                && let Some(&uidx) = umap.get(&trimmed.to_ascii_lowercase())
+            {
+                return Some(found.map_or(uidx, |f| f.min(uidx)));
             }
-            return None;
+            return found;
         }
         let umap = self.unicode_map.as_ref()?;
         umap.get(&trimmed.to_lowercase()).copied()
@@ -511,6 +518,8 @@ pub(crate) mod tests {
             ("/sub/Lead.txt", b"first", false),
             ("sub/lead.txt", b"second", false),
             ("Übung/Über.txt", b"uni", true),
+            ("\u{212A}.txt", b"kelvin", false),
+            ("K.txt", b"ascii-k", false),
             ("empty.txt", b"", false),
         ]);
         let zip = Zip::open(&z, &Limits::default()).unwrap();
@@ -518,6 +527,7 @@ pub(crate) mod tests {
         assert_eq!(zip.read("/SUB/LEAD.TXT").unwrap().unwrap(), b"first");
         assert_eq!(zip.read("übung/über.txt").unwrap().unwrap(), b"uni");
         assert_eq!(zip.read("ÜBUNG/ÜBER.TXT").unwrap().unwrap(), b"uni");
+        assert_eq!(zip.read("k.txt").unwrap().unwrap(), b"kelvin");
         assert_eq!(zip.read("empty.txt").unwrap().unwrap(), b"");
 
         let mut bad_stored = build(&[("a.txt", b"hello!", false)]);

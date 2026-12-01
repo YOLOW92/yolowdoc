@@ -365,9 +365,9 @@ unsafe fn sha256_8way_avx2(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
 
     for blk in 0..max_blocks {
         let mut finishing = 0u8;
-        for j in 0..count {
+        for (j, scr) in scratch.iter_mut().enumerate().take(count) {
             if blk < total_blocks[j] {
-                ptrs[j] = block_ptr(inputs[j], blk, total_blocks[j], &mut scratch[j]);
+                ptrs[j] = block_ptr(inputs[j], blk, total_blocks[j], scr);
                 if blk + 1 == total_blocks[j] {
                     finishing |= 1u8 << j;
                 }
@@ -598,9 +598,9 @@ unsafe fn sha256_4way_sse2(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
 
     for blk in 0..max_blocks {
         let mut finishing = 0u8;
-        for j in 0..count {
+        for (j, scr) in scratch.iter_mut().enumerate().take(count) {
             if blk < total_blocks[j] {
-                ptrs[j] = block_ptr(inputs[j], blk, total_blocks[j], &mut scratch[j]);
+                ptrs[j] = block_ptr(inputs[j], blk, total_blocks[j], scr);
                 if blk + 1 == total_blocks[j] {
                     finishing |= 1u8 << j;
                 }
@@ -924,9 +924,9 @@ unsafe fn sha256_4way_neon(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
 
     for blk in 0..max_blocks {
         let mut finishing = 0u8;
-        for j in 0..count {
+        for (j, scr) in scratch.iter_mut().enumerate().take(count) {
             if blk < total_blocks[j] {
-                ptrs[j] = block_ptr(inputs[j], blk, total_blocks[j], &mut scratch[j]);
+                ptrs[j] = block_ptr(inputs[j], blk, total_blocks[j], scr);
                 if blk + 1 == total_blocks[j] {
                     finishing |= 1u8 << j;
                 }
@@ -1081,5 +1081,132 @@ mod tests {
             crate::hw::with_feature_mask(crate::hw::FEAT_SSE2, || sha256_batch(&refs)),
             expected
         );
+    }
+
+    #[test]
+    fn sha256_shani_lane_layout_matches_intel_sdm_emulation() {
+        // 按 Intel SDM Vol. 2B 精确模拟 SHA256RNDS2 / SHA256MSG1 / SHA256MSG2，
+        // 核验 `sha256_shani` 的通道排列、轮常数、消息调度与状态提取在无 SHA-NI 硬件的机器上同样完全正确。
+        type V = [u32; 4]; // [lane0, lane1, lane2, lane3]
+        let set_epi32 = |e3: u32, e2: u32, e1: u32, e0: u32| -> V { [e0, e1, e2, e3] };
+        let setr_epi32 = |e0: u32, e1: u32, e2: u32, e3: u32| -> V { [e0, e1, e2, e3] };
+        let add = |a: V, b: V| -> V {
+            [
+                a[0].wrapping_add(b[0]),
+                a[1].wrapping_add(b[1]),
+                a[2].wrapping_add(b[2]),
+                a[3].wrapping_add(b[3]),
+            ]
+        };
+        let shuffle_0e = |a: V| -> V { [a[2], a[3], a[0], a[0]] };
+        let alignr_4 = |a: V, b: V| -> V { [b[1], b[2], b[3], a[0]] };
+        let sigma0 = |x: u32| x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+        let sigma1 = |x: u32| x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10);
+        let cap_s0 = |x: u32| x.rotate_right(2) ^ x.rotate_right(13) ^ x.rotate_right(22);
+        let cap_s1 = |x: u32| x.rotate_right(6) ^ x.rotate_right(11) ^ x.rotate_right(25);
+        let ch = |e: u32, f: u32, g: u32| (e & f) ^ ((!e) & g);
+        let maj = |a: u32, b: u32, c: u32| (a & b) ^ (a & c) ^ (b & c);
+
+        let rnds2 = |a: V, b: V, k: V| -> V {
+            let (a0, b0, c0, d0) = (b[3], b[2], a[3], a[2]);
+            let (e0, f0, g0, h0) = (b[1], b[0], a[1], a[0]);
+            let t1_0 = ch(e0, f0, g0)
+                .wrapping_add(cap_s1(e0))
+                .wrapping_add(k[0])
+                .wrapping_add(h0);
+            let a1 = t1_0.wrapping_add(maj(a0, b0, c0)).wrapping_add(cap_s0(a0));
+            let e1 = t1_0.wrapping_add(d0);
+            let (b1, c1, d1, f1, g1, h1) = (a0, b0, c0, e0, f0, g0);
+            let t1_1 = ch(e1, f1, g1)
+                .wrapping_add(cap_s1(e1))
+                .wrapping_add(k[1])
+                .wrapping_add(h1);
+            let a2 = t1_1.wrapping_add(maj(a1, b1, c1)).wrapping_add(cap_s0(a1));
+            let e2 = t1_1.wrapping_add(d1);
+            [e1, e2, a1, a2]
+        };
+        let msg1 = |a: V, b: V| -> V {
+            [
+                a[0].wrapping_add(sigma0(a[1])),
+                a[1].wrapping_add(sigma0(a[2])),
+                a[2].wrapping_add(sigma0(a[3])),
+                a[3].wrapping_add(sigma0(b[0])),
+            ]
+        };
+        let msg2 = |a: V, b: V| -> V {
+            let w16 = a[0].wrapping_add(sigma1(b[2]));
+            let w17 = a[1].wrapping_add(sigma1(b[3]));
+            let w18 = a[2].wrapping_add(sigma1(w16));
+            let w19 = a[3].wrapping_add(sigma1(w17));
+            [w16, w17, w18, w19]
+        };
+
+        let emu_shani = |data: &[u8]| -> [u8; 32] {
+            let mut abef = set_epi32(H0[0], H0[1], H0[4], H0[5]);
+            let mut cdgh = set_epi32(H0[2], H0[3], H0[6], H0[7]);
+            let compress = |abef: &mut V, cdgh: &mut V, blk: &[u8; 64]| {
+                let abef_save = *abef;
+                let cdgh_save = *cdgh;
+                let load16 = |o: usize| -> V {
+                    [
+                        u32::from_be_bytes(blk[o..o + 4].try_into().unwrap()),
+                        u32::from_be_bytes(blk[o + 4..o + 8].try_into().unwrap()),
+                        u32::from_be_bytes(blk[o + 8..o + 12].try_into().unwrap()),
+                        u32::from_be_bytes(blk[o + 12..o + 16].try_into().unwrap()),
+                    ]
+                };
+                let (mut m0, mut m1, mut m2, mut m3) =
+                    (load16(0), load16(16), load16(32), load16(48));
+                let r4 = |abef: &mut V, cdgh: &mut V, msg: V, i: usize| {
+                    let wk = add(msg, setr_epi32(K[i], K[i + 1], K[i + 2], K[i + 3]));
+                    *cdgh = rnds2(*cdgh, *abef, wk);
+                    let wk2 = shuffle_0e(wk);
+                    *abef = rnds2(*abef, *cdgh, wk2);
+                };
+                let step = |m0: V, m1: V, m2: V, m3: V| -> V {
+                    let t = msg1(m0, m1);
+                    let a = alignr_4(m3, m2);
+                    msg2(add(t, a), m3)
+                };
+                r4(abef, cdgh, m0, 0);
+                r4(abef, cdgh, m1, 4);
+                r4(abef, cdgh, m2, 8);
+                r4(abef, cdgh, m3, 12);
+                for base in (16..64).step_by(16) {
+                    m0 = step(m0, m1, m2, m3);
+                    r4(abef, cdgh, m0, base);
+                    m1 = step(m1, m2, m3, m0);
+                    r4(abef, cdgh, m1, base + 4);
+                    m2 = step(m2, m3, m0, m1);
+                    r4(abef, cdgh, m2, base + 8);
+                    m3 = step(m3, m0, m1, m2);
+                    r4(abef, cdgh, m3, base + 12);
+                }
+                *abef = add(*abef, abef_save);
+                *cdgh = add(*cdgh, cdgh_save);
+            };
+            let (chunks, rem) = data.as_chunks::<64>();
+            for blk in chunks {
+                compress(&mut abef, &mut cdgh, blk);
+            }
+            let mut last = [0u8; 64];
+            last[..rem.len()].copy_from_slice(rem);
+            last[rem.len()] = 0x80;
+            if rem.len() >= 56 {
+                compress(&mut abef, &mut cdgh, &last);
+                last = [0u8; 64];
+            }
+            last[56..64].copy_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
+            compress(&mut abef, &mut cdgh, &last);
+            let words = [
+                abef[3], abef[2], cdgh[3], cdgh[2], abef[1], abef[0], cdgh[1], cdgh[0],
+            ];
+            state_to_bytes(&words)
+        };
+
+        for len in [0usize, 1, 3, 55, 56, 63, 64, 65, 119, 120, 128, 513] {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 41 + 17) & 0xFF) as u8).collect();
+            assert_eq!(emu_shani(&data), sha256_scalar(&data), "len={len}");
+        }
     }
 }

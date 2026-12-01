@@ -1,7 +1,7 @@
 //! 文档转 Markdown：Word、Excel、PowerPoint、EPUB、CSV、OpenDocument、RTF、FB2、邮件、压缩包和文本类格式。
 //!
 //! 照 ECMA-376（OOXML）、EPUB 3（OCF/OPF）、RFC 4180、RFC 1951 自己实现，ZIP 目录、Inflate 解压、
-//! CRC-32、SHA-256 与 XML 解析均内置于本 crate 并提供运行时硬件 SIMD/加密指令分派（[`hw`]）。
+//! CRC-32、SHA-256 与 XML 解析均内置于本 crate 并提供运行时硬件 SIMD/加密指令分派（内部 `hw` 模块）。
 //! 所有输入都按不可信处理：解压量、单元格数、嵌套层数都有上限（[`Limits`]），XML 不展开任何声明的实体。
 //!
 //! EPUB 的正文是 XHTML，转换交给调用方（[`Options::html`]），这样和网页走同一个 HTML 提取器。

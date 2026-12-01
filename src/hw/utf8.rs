@@ -794,6 +794,36 @@ mod tests {
                 || is_valid_utf8(b)
             ));
         }
+
+        // 穷举所有 [0x80..=0xFF, 0x00..=0xFF] 跨 16 B / 32 B 边界组合，与 std 逐一比对
+        let masks: &[u8] = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                &[0xFF, crate::hw::FEAT_SSE2 | crate::hw::FEAT_SSSE3, 0]
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                &[0xFF, 0]
+            }
+        };
+        for &mask in masks {
+            crate::hw::with_feature_mask(mask, || {
+                for b0 in 0x80u8..=0xFF {
+                    for b1 in 0u8..=0xFF {
+                        for pref in [15usize, 31] {
+                            let mut v = vec![b'a'; pref + 18];
+                            v[pref] = b0;
+                            v[pref + 1] = b1;
+                            assert_eq!(
+                                is_valid_utf8(&v),
+                                std::str::from_utf8(&v).is_ok(),
+                                "mask={mask:#x} pref={pref} [{b0:#x},{b1:#x}]"
+                            );
+                        }
+                    }
+                }
+            });
+        }
     }
 
     #[test]
@@ -811,6 +841,13 @@ mod tests {
             assert_eq!(decode_utf16(&raw, le, false), sample);
             assert_eq!(
                 crate::hw::with_feature_mask(0, || decode_utf16(&raw, le, false)),
+                sample
+            );
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(
+                crate::hw::with_feature_mask(crate::hw::FEAT_SSE2, || decode_utf16(
+                    &raw, le, false
+                )),
                 sample
             );
             raw.push(0x42);

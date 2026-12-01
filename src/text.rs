@@ -24,15 +24,17 @@ pub(crate) fn convert(text: &str, format: Format, opts: &Options<'_>) -> Result<
     };
     let (markdown, parts, metadata) = match format {
         Format::Fenced(lang) => {
-            // 预算充足时直接借用 `text`，避免整份源代码多拷贝一次
-            let (body_cow, whole): (Cow<'_, str>, bool) = if text.len() <= budget::left() {
-                let ok = budget::spend(text.len());
-                (text, ok)
-            } else {
-                let mut owned = text.into_owned();
-                let ok = budget::clip(&mut owned);
-                (Cow::Owned(owned), ok)
-            };
+            // 预算充足时直接借用 `text`，避免整份源代码多拷贝一次；截断前保留原行数以便回退分支与未截断口径一致
+            let (body_cow, whole, raw_lines): (Cow<'_, str>, bool, Option<usize>) =
+                if text.len() <= budget::left() {
+                    let ok = budget::spend(text.len());
+                    (text, ok, None)
+                } else {
+                    let lines = count_lines(&text);
+                    let mut owned = text.into_owned();
+                    let ok = budget::clip(&mut owned);
+                    (Cow::Owned(owned), ok, Some(lines))
+                };
             let body: &str = &body_cow;
             let mut out = String::with_capacity(body.len() + 64);
             #[cfg(feature = "syntax")]
@@ -52,7 +54,11 @@ pub(crate) fn convert(text: &str, format: Format, opts: &Options<'_>) -> Result<
                     }
                     None => {
                         fence_into(&mut out, lang, body);
-                        (out, count_lines(body), Vec::new())
+                        (
+                            out,
+                            raw_lines.unwrap_or_else(|| count_lines(body)),
+                            Vec::new(),
+                        )
                     }
                 }
             }
@@ -60,7 +66,11 @@ pub(crate) fn convert(text: &str, format: Format, opts: &Options<'_>) -> Result<
             {
                 let _ = whole;
                 fence_into(&mut out, lang, body);
-                (out, count_lines(body), Vec::new())
+                (
+                    out,
+                    raw_lines.unwrap_or_else(|| count_lines(body)),
+                    Vec::new(),
+                )
             }
         }
         _ => {
@@ -321,6 +331,15 @@ mod tests {
     fn code_without_symbols_stays_one_block() {
         let out = run("x = 1\n", Format::Fenced("python"));
         assert_eq!(out.markdown, "```python\nx = 1\n```\n");
+
+        // 预算截断时，Format::Fenced 的 parts 计数与 Format::Text 保持一致（按截断前原行数统计）
+        let src = "a: 1\n".repeat(100);
+        let mut opts = Options::default();
+        opts.limits.max_output_bytes = 50;
+        let txt = crate::convert_text(&src, Format::Text, &opts).unwrap();
+        let yaml = crate::convert_text(&src, Format::Fenced("yaml"), &opts).unwrap();
+        assert_eq!(yaml.parts, txt.parts);
+        assert_eq!(yaml.parts, 100);
     }
 
     #[cfg(feature = "syntax")]
