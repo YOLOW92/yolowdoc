@@ -60,14 +60,38 @@ impl Rels {
     }
 
     /// 读部件 `part` 的关系（`dir/_rels/name.rels`）；没有关系部件时为空。
+    /// 常见路径（≤ 256 B）在栈上拼接查询，避免关系部件缺失时的堆分配。
     pub(crate) fn of(zip: &Zip<'_>, part: &str) -> Result<Rels, Error> {
         let (dir, name) = part.rsplit_once('/').unwrap_or(("", part));
-        let path = if dir.is_empty() {
-            format!("_rels/{name}.rels")
+        let sep = usize::from(!dir.is_empty());
+        let need = dir.len() + sep + 6 + name.len() + 5;
+        let xml = if need <= 256 {
+            let mut buf = [0u8; 256];
+            let mut n = 0usize;
+            if !dir.is_empty() {
+                buf[..dir.len()].copy_from_slice(dir.as_bytes());
+                n = dir.len();
+                buf[n] = b'/';
+                n += 1;
+            }
+            buf[n..n + 6].copy_from_slice(b"_rels/");
+            n += 6;
+            buf[n..n + name.len()].copy_from_slice(name.as_bytes());
+            n += name.len();
+            buf[n..n + 5].copy_from_slice(b".rels");
+            n += 5;
+            // SAFETY: `dir` 与 `name` 均来自合法 UTF-8，其余为纯 ASCII 字面量。
+            let path = unsafe { std::str::from_utf8_unchecked(&buf[..n]) };
+            zip.read_text_cow(path)?
         } else {
-            format!("{dir}/_rels/{name}.rels")
+            let path = if dir.is_empty() {
+                format!("_rels/{name}.rels")
+            } else {
+                format!("{dir}/_rels/{name}.rels")
+            };
+            zip.read_text_cow(&path)?
         };
-        match zip.read_text(&path)? {
+        match xml {
             Some(xml) => Rels::parse(&xml, dir),
             None => Ok(Rels::default()),
         }
@@ -152,7 +176,7 @@ pub(crate) fn main_part(zip: &Zip<'_>, default: &str) -> Result<String, Error> {
 
 /// 核心属性（docProps/core.xml）：标题进 `title`，作者、主题等进 `metadata`。
 pub(crate) fn core_properties(zip: &Zip<'_>, out: &mut Converted) -> Result<(), Error> {
-    let Some(xml) = zip.read_text("docProps/core.xml")? else {
+    let Some(xml) = zip.read_text_cow("docProps/core.xml")? else {
         return Ok(());
     };
     let mut r = Reader::new(&xml);

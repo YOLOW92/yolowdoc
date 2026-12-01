@@ -2,8 +2,18 @@
 //! 这些格式本身就是给人读的，转换只做换行统一和预算控制，不重新排版。
 
 use std::borrow::Cow;
+#[cfg(feature = "syntax")]
+use std::fmt::Write as _;
 
-use crate::{Converted, Error, Format, Options, budget, check_deadline};
+use crate::{Converted, Error, Format, Options, budget, check_deadline, hw};
+
+#[inline]
+fn count_lines(s: &str) -> usize {
+    if s.is_empty() {
+        return 0;
+    }
+    hw::scan::count_byte(s.as_bytes(), b'\n') + usize::from(!s.ends_with('\n'))
+}
 
 pub(crate) fn convert(text: &str, format: Format, opts: &Options<'_>) -> Result<Converted, Error> {
     check_deadline(opts)?;
@@ -12,41 +22,51 @@ pub(crate) fn convert(text: &str, format: Format, opts: &Options<'_>) -> Result<
         Format::Markdown => markdown_title(&text),
         _ => None,
     };
-    let default_parts = text.lines().count();
-    let mut body = text.into_owned();
-    let whole = budget::clip(&mut body);
     let (markdown, parts, metadata) = match format {
         Format::Fenced(lang) => {
-            let mut out = String::with_capacity(body.len() + 16);
+            // 预算充足时直接借用 `text`，避免整份源代码多拷贝一次
+            let (body_cow, whole): (Cow<'_, str>, bool) = if text.len() <= budget::left() {
+                let ok = budget::spend(text.len());
+                (text, ok)
+            } else {
+                let mut owned = text.into_owned();
+                let ok = budget::clip(&mut owned);
+                (Cow::Owned(owned), ok)
+            };
+            let body: &str = &body_cow;
+            let mut out = String::with_capacity(body.len() + 64);
             #[cfg(feature = "syntax")]
             {
                 // 被预算截断的代码不解析：半截文件的结构不可信
                 let outline = if whole {
-                    yolowsyntax::outline(lang, &body)
+                    yolowsyntax::outline(lang, body)
                 } else {
                     None
                 };
                 match outline {
                     Some(o) => {
                         let sym_parts = o.symbols.len();
-                        sections_into(&mut out, lang, &body, &o);
+                        sections_into(&mut out, lang, body, &o);
                         let meta = code_metadata(lang, &o);
                         (out, sym_parts, meta)
                     }
                     None => {
-                        fence_into(&mut out, lang, &body);
-                        (out, default_parts, Vec::new())
+                        fence_into(&mut out, lang, body);
+                        (out, count_lines(body), Vec::new())
                     }
                 }
             }
             #[cfg(not(feature = "syntax"))]
             {
                 let _ = whole;
-                fence_into(&mut out, lang, &body);
-                (out, default_parts, Vec::new())
+                fence_into(&mut out, lang, body);
+                (out, count_lines(body), Vec::new())
             }
         }
         _ => {
+            let default_parts = count_lines(&text);
+            let mut body = text.into_owned();
+            budget::clip(&mut body);
             if !body.is_empty() && !body.ends_with('\n') {
                 body.push('\n');
             }
@@ -75,12 +95,23 @@ fn sections_into(out: &mut String, lang: &str, body: &str, outline: &yolowsyntax
             out.push('\n');
         }
         if let Some(title) = &section.title {
-            let clean = title.replace('`', "");
+            out.push_str("## ");
+            let clean: Cow<'_, str> = if title.as_bytes().contains(&b'`') {
+                Cow::Owned(title.replace('`', ""))
+            } else {
+                Cow::Borrowed(title.as_str())
+            };
             match clean.split_once(' ') {
                 Some((label, name)) => {
-                    out.push_str(&format!("## {label} `{name}`\n\n"));
+                    out.push_str(label);
+                    out.push_str(" `");
+                    out.push_str(name);
+                    out.push_str("`\n\n");
                 }
-                None => out.push_str(&format!("## {clean}\n\n")),
+                None => {
+                    out.push_str(&clean);
+                    out.push_str("\n\n");
+                }
             }
         }
         fence_into(out, lang, text);
@@ -120,7 +151,7 @@ fn code_metadata(lang: &str, outline: &yolowsyntax::Outline) -> Vec<(String, Str
         if !list.is_empty() {
             let mut value = list[..list.len().min(MAX_LISTED)].join(", ");
             if list.len() > MAX_LISTED {
-                value.push_str(&format!(" (+{} more)", list.len() - MAX_LISTED));
+                let _ = write!(value, " (+{} more)", list.len() - MAX_LISTED);
             }
             out.push((key.to_string(), value));
         }
@@ -131,8 +162,20 @@ fn code_metadata(lang: &str, outline: &yolowsyntax::Outline) -> Vec<(String, Str
 /// 去掉 BOM，换行统一成 `\n`。
 fn normalize(text: &str) -> Cow<'_, str> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if text.contains('\r') {
-        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    if memchr::memchr(b'\r', text.as_bytes()).is_some() {
+        let mut out = String::with_capacity(text.len());
+        let b = text.as_bytes();
+        let mut i = 0usize;
+        while let Some(k) = memchr::memchr(b'\r', &b[i..]) {
+            out.push_str(&text[i..i + k]);
+            out.push('\n');
+            i += k + 1;
+            if b.get(i) == Some(&b'\n') {
+                i += 1;
+            }
+        }
+        out.push_str(&text[i..]);
+        Cow::Owned(out)
     } else {
         Cow::Borrowed(text)
     }
@@ -140,21 +183,47 @@ fn normalize(text: &str) -> Cow<'_, str> {
 
 /// 写一个代码块。围栏比内容里最长的反引号串多一个（CommonMark 的规则），内容里有 ``` 也不会提前结束。
 pub(crate) fn fence_into(out: &mut String, lang: &str, body: &str) {
-    let mut longest = 0;
-    let mut run = 0;
-    for b in body.bytes() {
-        run = if b == b'`' { run + 1 } else { 0 };
-        longest = longest.max(run);
-    }
-    let fence = "`".repeat((longest + 1).max(3));
-    out.push_str(&fence);
+    let bytes = body.as_bytes();
+    let longest = if let Some(first) = memchr::memchr(b'`', bytes) {
+        let mut max_run = 0usize;
+        let mut i = first;
+        while i < bytes.len() {
+            let mut run = 0usize;
+            while i < bytes.len() && bytes[i] == b'`' {
+                run += 1;
+                i += 1;
+            }
+            if run > max_run {
+                max_run = run;
+            }
+            match memchr::memchr(b'`', &bytes[i..]) {
+                Some(k) => i += k,
+                None => break,
+            }
+        }
+        max_run
+    } else {
+        0
+    };
+    let n = (longest + 1).max(3);
+    const BACKTICKS: &str = "````````````````";
+    let push_fence = |out: &mut String| {
+        if n <= BACKTICKS.len() {
+            out.push_str(&BACKTICKS[..n]);
+        } else {
+            for _ in 0..n {
+                out.push('`');
+            }
+        }
+    };
+    push_fence(out);
     out.push_str(lang);
     out.push('\n');
     out.push_str(body);
     if !body.is_empty() && !body.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str(&fence);
+    push_fence(out);
     out.push('\n');
 }
 
@@ -252,5 +321,54 @@ mod tests {
     fn code_without_symbols_stays_one_block() {
         let out = run("x = 1\n", Format::Fenced("python"));
         assert_eq!(out.markdown, "```python\nx = 1\n```\n");
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn syntax_021_splits_rust_typescript_go_and_c_and_respects_budget() {
+        let rust_src = "use std::fmt;\n\npub struct Point { x: i32 }\n\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
+        let rs = run(rust_src, Format::Fenced("rust"));
+        assert!(rs.markdown.contains("## struct `Point`"), "{}", rs.markdown);
+        assert!(rs.markdown.contains("## function `add`"), "{}", rs.markdown);
+
+        let go_src = "package main\n\nimport \"fmt\"\n\ntype User struct { Name string }\n\nfunc Greet(u User) { fmt.Println(u.Name) }\n";
+        let go = run(go_src, Format::Fenced("go"));
+        assert!(
+            go.markdown.contains("## function `Greet`"),
+            "{}",
+            go.markdown
+        );
+
+        let ts_src = "import { x } from './m';\n\nexport class Service {\n  run(): number { return 1; }\n}\n\nexport function helper(): void {}\n";
+        let ts = run(ts_src, Format::Fenced("typescript"));
+        assert!(
+            ts.markdown.contains("## class `Service`"),
+            "{}",
+            ts.markdown
+        );
+        assert!(
+            ts.markdown.contains("## function `helper`"),
+            "{}",
+            ts.markdown
+        );
+
+        let c_src = "#include <stdio.h>\n\nint square(int x) {\n    return x * x;\n}\n";
+        let c_out = run(c_src, Format::Fenced("c"));
+        assert!(
+            c_out.markdown.contains("## function `square`"),
+            "{}",
+            c_out.markdown
+        );
+
+        // 超出输出预算时截断并安全退回，不 panic
+        let big_rs = "pub fn f() { let _ = 1; }\n".repeat(400);
+        let mut opts = Options::default();
+        opts.limits.max_output_bytes = 512;
+        let capped = crate::convert_text(&big_rs, Format::Fenced("rust"), &opts).unwrap();
+        assert!(
+            capped.markdown.len() <= 512,
+            "len={}",
+            capped.markdown.len()
+        );
     }
 }

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.0 - 2026-12-01
+
+- **Hardware-Adaptive Acceleration (`src/hw/`)**: Lifted `#![cfg_attr(not(test), forbid(unsafe_code))]` to `#![deny(unsafe_op_in_unsafe_fn)]` with documented `// SAFETY:` invariants, lock-free `AtomicU8` runtime ISA dispatch (x86-64 AVX2/SSE4.1/SSSE3/SSE2/PCLMULQDQ/SHA-NI and AArch64 NEON/CRC32/SHA2), bit-exact portable scalar fallbacks, and Linux `PROT_NONE` MMU guard-page zero-overread tests (`src/hw/mod.rs`, `tests/safety.rs`).
+- **Built-in RFC 1951 Inflate, CRC-32 & FIPS 180-4 SHA-256 (Removed Runtime `miniz_oxide` & `sha2`)**:
+  - Self-written RFC 1951 Inflate decoder (`src/hw/inflate.rs`) using Fabian Giesen Variant-4 64-bit bit-buffering, adaptive-root canonical Huffman tables (up to 11-bit root under Mark Adler's `enough` bound, `MaybeUninit` dynamic scratch tables), direct uninitialized output writes, and peeled 16 B/8 B/4 B + `STEP16` overlapping match copies.
+  - Self-written ISO-3309 CRC-32 (`src/hw/crc32.rs`) using Gopal et al. (Intel 2009) 4-way 64 B PCLMULQDQ + Barrett reduction over GF(2)[x], AArch64 `__crc32*`, and slice-by-8 fallback.
+  - Self-written FIPS 180-4 SHA-256 (`src/hw/sha256.rs`) with Guilford et al. (Intel 2012) 8-round unrolled 8-way AVX2 multi-buffer hashing (zero-cross-lane 4×4 transpose + length-sorted grouping), 4-way SSE2/NEON, x86-64 SHA-NI, and AArch64 SHA2. `miniz_oxide` and `sha2` moved to `[dev-dependencies]` solely as test fixtures and differential oracles.
+- **SIMD Text, UTF-8/UTF-16, CSV, XML & Markdown Pipelines**:
+  - Keiser & Lemire (SPE 2021) AVX2/SSSE3/NEON UTF-8 validation with ASCII fast bypass and vectorized UTF-16 LE/BE ASCII packing (`src/hw/utf8.rs`).
+  - Langdale & Lemire (VLDB 2019) 2-nibble `vpshufb`/`vqtbl1q_u8` zero-false-positive scanners (`src/hw/scan.rs`) for Markdown escaping, table-cell normalization, single-pass clean-prose / clean-squeeze verification, RTF delimiters, XML `<`/`&` & tag scanning, and 64-byte CSV structural/hard/space bitmasks.
+  - Direct byte-level XML fast paths (`Reader::try_fast_xlsx`, `Reader::try_fast_plain_para`, `Reader::try_fast_plain_run`, `text_until_end_cow`) with 100% fallback to general `Reader::next()`.
+  - Compact `u32` `md::Grid` indexing with `Grid::render_bounded`, raw-pointer pre-sized rendering, dual-window O(1) CSV Identity Cell classification, Matula (1968) zero-parse Excel `"General"` numeric fast path, zero-copy `Zip::read_cow`/`read_text_cow` + flat open-addressed ASCII entry index, streaming SQLite-to-`Grid` row decoding, lazy `pptx::Para::plain`, stack-buffered `opc::Rels::of`, and faster `bzip2` / `lzma` / `rtf` / Base64 MIME decoding.
+- **Upgraded Optional Dependencies**:
+  - Upgraded `yolowzstd` `0.1.2` → `0.3.1` with `DecompressOptions::new().with_threads(0)` enabling hardware SIMD and multi-frame parallel Zstandard decoding for `.zst` / `.tar.zst`.
+  - Upgraded `yolowsyntax` `0.1.2` → `0.2.1` with hardware-accelerated lexing/parsing and zero-copy source borrowing within output budgets.
+- **Measured Performance (`examples/bench.rs`, i7-10700, `taskset -c 4`, `--release`, identical `out=` byte counts across all 16 workloads)**: `docx_200p` 0.170 → 0.032 ms (5.3×), `docx_2500p` 1.910 → 0.300 ms (6.4×), `docx_20000p` 15.825 → 2.635 ms (6.0×), `xlsx_200x6` 0.603 → 0.132 ms (4.6×), `xlsx_4000x8` 15.212 → 2.890 ms (5.3×), `xlsx_5k_rep_512B` 4.240 → 0.457 ms (9.3×), `xlsx_25000x4` 46.726 → 9.799 ms (4.8×), `pptx_60s` 0.507 → 0.239 ms (2.1×), `pptx_300s` 2.465 → 1.144 ms (2.2×), `media_40img` 2.720 → 0.425 ms (6.4×), `csv_10000r` 2.094 → 0.695 ms (3.0×), `csv_1M_rows` 97.313 → 37.287 ms (2.6×), `sqlite_4800r` 1.782 → 0.421 ms (4.2×), `zip_200f` 0.075 → 0.021 ms (3.6×), `tar_200f` 0.064 → 0.027 ms (2.4×), `nested_archive_400f` 0.270 → 0.066 ms (4.1×).
+
 ## 0.1.1 - 2026-11-14
 
 - Verify ISO-3309 CRC-32 checksums on ZIP entry reads and normalize leading-slash/case lookup keys consistently in `Zip::open`.

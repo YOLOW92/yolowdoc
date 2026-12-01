@@ -546,4 +546,38 @@ fn main() {
             .markdown
             .len()
     });
+
+    #[cfg(feature = "zstd")]
+    {
+        // 4 帧拼接 tar.zst（覆盖 yolowzstd 0.3.1 多帧并行解码）
+        let chunk_sz = tar_arch.len().div_ceil(4);
+        let mut tar_zst = Vec::new();
+        for chunk in tar_arch.chunks(chunk_sz) {
+            tar_zst.extend(yolowzstd::compress(chunk, 3));
+        }
+        bench("zstd_tar_200f_4f", tar_zst.len(), rounds, || {
+            convert(&tar_zst, Format::Archive, &opts)
+                .unwrap()
+                .markdown
+                .len()
+        });
+    }
+
+    #[cfg(feature = "syntax")]
+    {
+        let mut rust_src = String::from("use std::collections::HashMap;\n\n");
+        for i in 0..320 {
+            rust_src.push_str(&format!(
+                "pub struct Item{i} {{ pub id: u64, pub score: f64 }}\n\
+                 pub fn compute_{i}(a: u64, b: u64) -> u64 {{ a.wrapping_mul(31).wrapping_add(b) ^ {i} }}\n\n"
+            ));
+        }
+        let rust_bytes = rust_src.as_bytes();
+        bench("syntax_rust_64k", rust_bytes.len(), rounds, || {
+            convert(rust_bytes, Format::Fenced("rust"), &opts)
+                .unwrap()
+                .markdown
+                .len()
+        });
+    }
 }

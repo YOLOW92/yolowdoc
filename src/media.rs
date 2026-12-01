@@ -4,10 +4,10 @@
 //! 不解码，只列出；[`media_bytes`] 从 ZIP 里原样取出。和转换（[`crate::convert`]）分开，
 //! 不需要图片时不多读一个部件。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use sha2::{Digest, Sha256};
-
+use crate::hw::sha256;
 use crate::opc::{self, Rels, resolve};
 use crate::xml::{Reader, Tok, local_name};
 use crate::zip::Zip;
@@ -80,19 +80,35 @@ pub fn media(bytes: &[u8], format: Format, opts: &Options<'_>) -> Result<Vec<Med
         found.part(&p);
     }
     let mut out = Vec::with_capacity(found.order.len());
-    for part in found.order {
-        check_deadline(opts)?;
-        let Some(data) = zip.read(&part)? else {
-            continue; // 引用指向不存在的部件
-        };
-        let locations = found.locations.remove(&part).unwrap_or_default();
-        out.push(Media {
-            format: sniff(&data, &part),
-            bytes: data.len() as u64,
-            hash: hex(&Sha256::digest(&data)),
-            part,
-            locations,
-        });
+    const BATCH: usize = 8;
+    let mut order_iter = found.order.into_iter();
+    loop {
+        let mut batch: Vec<(String, Cow<'_, [u8]>, Vec<MediaLocation>)> = Vec::with_capacity(BATCH);
+        while batch.len() < BATCH {
+            let Some(part) = order_iter.next() else {
+                break;
+            };
+            check_deadline(opts)?;
+            let Some(data) = zip.read_cow(&part)? else {
+                continue; // 引用指向不存在的部件
+            };
+            let locations = found.locations.remove(&part).unwrap_or_default();
+            batch.push((part, data, locations));
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let slices: Vec<&[u8]> = batch.iter().map(|(_, d, _)| d.as_ref()).collect();
+        let digests = sha256::sha256_batch(&slices);
+        for ((part, data, locations), digest) in batch.into_iter().zip(digests) {
+            out.push(Media {
+                format: sniff(&data, &part),
+                bytes: data.len() as u64,
+                hash: sha256::hex_string(&digest),
+                part,
+                locations,
+            });
+        }
     }
     Ok(out)
 }
@@ -365,16 +381,6 @@ fn sniff(data: &[u8], part: &str) -> String {
             .map_or("bin".to_string(), |(_, e)| e.to_ascii_lowercase());
     };
     f.to_string()
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }
 
 #[cfg(test)]

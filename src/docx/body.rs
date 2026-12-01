@@ -1,17 +1,20 @@
 //! 正文（`w:body`、脚注、文本框、表格单元格）的遍历：段落、文字块、表格（ECMA-376 17.3、17.4）。
 
+use std::borrow::Cow;
+
 use super::Ctx;
 use super::math;
 use super::symbol::symbol_char;
 use super::table::table;
-use crate::md::{Block, escape};
+use crate::hw::scan;
+use crate::md::{Block, escape, escape_into, squeeze, squeeze_into};
 use crate::xml::{Attrs, Reader, Tok, local_name};
 use crate::{Error, check_deadline};
 
 /// 一段行内文字和它的格式。`raw` 的是已经拼好的 Markdown（图片、公式、脚注引用），不再转义。
 #[derive(Debug, Clone, Default)]
-struct Seg {
-    text: String,
+struct Seg<'a> {
+    text: Cow<'a, str>,
     bold: bool,
     italic: bool,
     link: Option<String>,
@@ -23,7 +26,20 @@ pub(super) fn container(r: &mut Reader<'_>, ctx: &mut Ctx<'_>) -> Result<Vec<Blo
     let mut blocks = Vec::new();
     let mut depth = 1;
     let mut count = 0u32;
-    while let Some(t) = r.next()? {
+    loop {
+        if depth == 1
+            && ctx.default_is_plain
+            && let Some(text) =
+                r.try_fast_plain_para(b"<w:p", b"<w:r", b"<w:t", b"</w:t></w:r></w:p>")
+        {
+            count += 1;
+            if count.is_multiple_of(256) {
+                check_deadline(ctx.opts)?;
+            }
+            push_fast_plain_para(text, &mut blocks);
+            continue;
+        }
+        let Some(t) = r.next()? else { break };
         match t {
             Tok::Start(name, a) => match local_name(name) {
                 "p" => {
@@ -34,7 +50,6 @@ pub(super) fn container(r: &mut Reader<'_>, ctx: &mut Ctx<'_>) -> Result<Vec<Blo
                     paragraph(r, ctx, &mut blocks)?;
                 }
                 "tbl" => blocks.extend(table(r, ctx)?),
-                // 删除的内容、节属性、Office 2010 以后的替代内容的旧版备份（和新版重复）
                 "del" | "moveFrom" | "sectPr" | "Fallback" => r.skip()?,
                 "oMathPara" | "oMath" => {
                     let node = math::Node::read(r, local_name(name))?;
@@ -57,27 +72,45 @@ pub(super) fn container(r: &mut Reader<'_>, ctx: &mut Ctx<'_>) -> Result<Vec<Blo
     Ok(blocks)
 }
 
+#[inline]
+fn push_fast_plain_para(text: &str, out: &mut Vec<Block>) {
+    if text.is_empty() {
+        return;
+    }
+    if scan::is_clean_plain_prose(text.as_bytes()) {
+        out.push(Block::Para(text.to_owned()));
+        return;
+    }
+    let mut s = single_plain_squeezed(text);
+    if s.is_empty() {
+        return;
+    }
+    if s.as_bytes().contains(&b'\n') {
+        s = s.replace('\n', "\\\n");
+    }
+    out.push(Block::Para(s));
+}
+
 #[derive(Default)]
-struct ParaProps {
-    style: Option<String>,
-    num: Option<(String, u8)>,
+struct ParaProps<'a> {
+    style: Option<Cow<'a, str>>,
+    num: Option<(Cow<'a, str>, u8)>,
     outline: Option<u8>,
 }
 
-fn paragraph_props(r: &mut Reader<'_>, p: &mut ParaProps) -> Result<(), Error> {
+fn paragraph_props<'a>(r: &mut Reader<'a>, p: &mut ParaProps<'a>) -> Result<(), Error> {
     let mut depth = 1;
-    let mut num_id = None;
+    let mut num_id: Option<Cow<'a, str>> = None;
     let mut ilvl = 0u8;
     while let Some(t) = r.next()? {
         match t {
             Tok::Start(name, a) => match local_name(name) {
-                // 段落标记的字符格式、修订前的旧属性
                 "rPr" | "pPrChange" | "sectPr" => r.skip()?,
                 local => {
                     depth += 1;
                     match local {
-                        "pStyle" => p.style = a.get("val").map(|v| v.into_owned()),
-                        "numId" => num_id = a.get("val").map(|v| v.into_owned()),
+                        "pStyle" => p.style = a.get("val"),
+                        "numId" => num_id = a.get("val"),
                         "ilvl" => ilvl = a.get("val").and_then(|v| v.parse().ok()).unwrap_or(0),
                         "outlineLvl" => p.outline = a.get("val").and_then(|v| v.parse().ok()),
                         _ => {}
@@ -100,15 +133,20 @@ fn paragraph_props(r: &mut Reader<'_>, p: &mut ParaProps) -> Result<(), Error> {
 }
 
 /// 读一个段落，产出的块（通常一个；段落里的文本框、行内的表格另成块）追加到 `out`。
-pub(super) fn paragraph(
-    r: &mut Reader<'_>,
+pub(super) fn paragraph<'a>(
+    r: &mut Reader<'a>,
     ctx: &mut Ctx<'_>,
     out: &mut Vec<Block>,
 ) -> Result<(), Error> {
+    if ctx.default_is_plain
+        && let Some(text) = r.try_fast_plain_run(b"<w:r", b"<w:t", b"</w:t></w:r></w:p>")
+    {
+        push_fast_plain_para(text, out);
+        return Ok(());
+    }
     let mut props = ParaProps::default();
-    let mut segs: Vec<Seg> = Vec::new();
+    let mut segs: Vec<Seg<'a>> = Vec::new();
     let mut extra = Vec::new();
-    // 当前所在的超链接（嵌套时以最内层为准）和它开始时的深度
     let mut links: Vec<(usize, Option<String>)> = Vec::new();
     let mut depth = 1usize;
     while let Some(t) = r.next()? {
@@ -129,7 +167,7 @@ pub(super) fn paragraph(
                     let tex = tex.trim();
                     if !tex.is_empty() {
                         segs.push(Seg {
-                            text: format!("${tex}$"),
+                            text: Cow::Owned(format!("${tex}$")),
                             raw: true,
                             ..Seg::default()
                         });
@@ -151,7 +189,9 @@ pub(super) fn paragraph(
         }
     }
     finish_paragraph(ctx, props, &segs, out);
-    out.extend(extra);
+    if !extra.is_empty() {
+        out.extend(extra);
+    }
     Ok(())
 }
 
@@ -172,33 +212,52 @@ fn on(a: &Attrs<'_>) -> bool {
 }
 
 /// 一个文字块 `w:r`：格式、文字、换行、脚注引用、图片、文本框。
-fn run(
-    r: &mut Reader<'_>,
+fn run<'a>(
+    r: &mut Reader<'a>,
     ctx: &mut Ctx<'_>,
-    segs: &mut Vec<Seg>,
+    segs: &mut Vec<Seg<'a>>,
     extra: &mut Vec<Block>,
     link: Option<String>,
 ) -> Result<(), Error> {
     let mut bold = false;
     let mut italic = false;
-    let mut text = String::new();
+    let mut text: Option<Cow<'a, str>> = None;
     let mut depth = 1;
     let mut in_rpr = false;
-    // 用 Symbol 字体写的文字：字符码按 Symbol 编码解释（Word 插入的符号常是私用区的 F0xx）
     let mut symbol_font = false;
-    let flush = |text: &mut String,
-                 segs: &mut Vec<Seg>,
+
+    let append_cow = |dst: &mut Option<Cow<'a, str>>, piece: Cow<'a, str>| {
+        if piece.is_empty() {
+            return;
+        }
+        match dst {
+            None => *dst = Some(piece),
+            Some(existing) => existing.to_mut().push_str(&piece),
+        }
+    };
+    let append_char = |dst: &mut Option<Cow<'a, str>>, ch: char| match dst {
+        None => {
+            let mut s = String::with_capacity(4);
+            s.push(ch);
+            *dst = Some(Cow::Owned(s));
+        }
+        Some(existing) => existing.to_mut().push(ch),
+    };
+    let flush = |text: &mut Option<Cow<'a, str>>,
+                 segs: &mut Vec<Seg<'a>>,
                  bold,
                  italic,
                  link: &Option<String>,
                  symbol: bool| {
-        if !text.is_empty() {
-            let mut t = std::mem::take(text);
+        if let Some(mut t) = text.take()
+            && !t.is_empty()
+        {
             if symbol {
-                t = t
-                    .chars()
-                    .map(|c| symbol_char("Symbol", c as u32).unwrap_or(c))
-                    .collect();
+                t = Cow::Owned(
+                    t.chars()
+                        .map(|c| symbol_char("Symbol", c as u32).unwrap_or(c))
+                        .collect(),
+                );
             }
             segs.push(Seg {
                 text: t,
@@ -214,10 +273,13 @@ fn run(
             Tok::Start(name, a) => {
                 let local = local_name(name);
                 match local {
-                    "rPrChange" => r.skip()?,
-                    "t" => text.push_str(&r.text_until_end()?),
-                    // 域代码、删除的文字不输出；域的结果是普通文字，照常输出
-                    "instrText" | "delText" | "delInstrText" | "Fallback" => r.skip()?,
+                    "t" => {
+                        let piece = r.text_until_end_cow()?;
+                        append_cow(&mut text, piece);
+                    }
+                    "rPrChange" | "instrText" | "delText" | "delInstrText" | "Fallback" => {
+                        r.skip()?
+                    }
                     "drawing" | "pict" | "object" => {
                         flush(&mut text, segs, bold, italic, &link, symbol_font);
                         drawing(r, ctx, segs, extra)?;
@@ -234,13 +296,13 @@ fn run(
                                     .or_else(|| a.get("hAnsi"))
                                     .is_some_and(|f| f.eq_ignore_ascii_case("symbol"));
                             }
-                            "tab" | "ptab" if !in_rpr => text.push(' '),
+                            "tab" | "ptab" if !in_rpr => append_char(&mut text, ' '),
                             "br" | "cr" => {
                                 if a.get("type").is_none_or(|t| t == "textWrapping") {
-                                    text.push('\n');
+                                    append_char(&mut text, '\n');
                                 }
                             }
-                            "noBreakHyphen" => text.push('-'),
+                            "noBreakHyphen" => append_char(&mut text, '-'),
                             "sym" => {
                                 let font = a.get("font").unwrap_or_default();
                                 if let Some(c) = a
@@ -248,7 +310,7 @@ fn run(
                                     .and_then(|c| u32::from_str_radix(&c, 16).ok())
                                     .and_then(|c| symbol_char(&font, c))
                                 {
-                                    text.push(c);
+                                    append_char(&mut text, c);
                                 }
                             }
                             "footnoteReference" | "endnoteReference" => {
@@ -256,7 +318,7 @@ fn run(
                                 if let Some(id) = a.get("id") {
                                     let label = ctx.note_label(local == "endnoteReference", &id);
                                     segs.push(Seg {
-                                        text: format!("[^{label}]"),
+                                        text: Cow::Owned(format!("[^{label}]")),
                                         raw: true,
                                         ..Seg::default()
                                     });
@@ -287,7 +349,7 @@ fn run(
 fn drawing(
     r: &mut Reader<'_>,
     ctx: &mut Ctx<'_>,
-    segs: &mut Vec<Seg>,
+    segs: &mut Vec<Seg<'_>>,
     extra: &mut Vec<Block>,
 ) -> Result<(), Error> {
     let mut alt = String::new();
@@ -334,9 +396,9 @@ fn drawing(
         }
     }
     if let Some(src) = target {
-        let alt = crate::md::squeeze(&alt.replace(['[', ']', '\n'], " "));
+        let alt = squeeze(&alt.replace(['[', ']', '\n'], " "));
         segs.push(Seg {
-            text: format!("![{}]({})", escape(&alt), src.replace(' ', "%20")),
+            text: Cow::Owned(format!("![{}]({})", escape(&alt), src.replace(' ', "%20"))),
             raw: true,
             ..Seg::default()
         });
@@ -345,17 +407,19 @@ fn drawing(
 }
 
 /// 把行内片段拼成 Markdown：相邻同格式的片段合并，强调记号贴着文字（空白移到记号外面）。
-fn inline(segs: &[Seg], plain: bool) -> String {
+fn inline(segs: &[Seg<'_>], plain: bool) -> String {
     let mut out = String::new();
     let mut i = 0;
+    let mut buf = String::new();
     while i < segs.len() {
         let s = &segs[i];
         let mut j = i + 1;
-        let mut text = if s.raw {
-            s.text.clone()
+        buf.clear();
+        if s.raw {
+            buf.push_str(&s.text);
         } else {
-            escape(&s.text)
-        };
+            escape_into(&mut buf, &s.text);
+        }
         while j < segs.len()
             && !segs[j].raw
             && !s.raw
@@ -363,7 +427,7 @@ fn inline(segs: &[Seg], plain: bool) -> String {
             && segs[j].italic == s.italic
             && segs[j].link == s.link
         {
-            text.push_str(&escape(&segs[j].text));
+            escape_into(&mut buf, &segs[j].text);
             j += 1;
         }
         let marks = if plain || s.raw {
@@ -376,48 +440,107 @@ fn inline(segs: &[Seg], plain: bool) -> String {
                 _ => "",
             }
         };
-        let core = text.trim();
-        let lead = &text[..text.len() - text.trim_start().len()];
-        let trail = &text[text.trim_end().len()..];
-        let mut piece = if core.is_empty() || marks.is_empty() || core.contains('\n') {
-            core.to_string()
-        } else {
-            format!("{marks}{core}{marks}")
-        };
-        if let Some(url) = s.link.as_ref().filter(|_| !plain && !core.is_empty()) {
-            piece = format!("[{piece}]({})", url.replace(' ', "%20").replace(')', "%29"));
-        }
+        let core = buf.trim();
+        let lead = &buf[..buf.len() - buf.trim_start().len()];
+        let trail = &buf[buf.trim_end().len()..];
+        let has_link = s.link.as_ref().filter(|_| !plain && !core.is_empty());
         out.push_str(lead);
-        out.push_str(&piece);
+        if let Some(url) = has_link {
+            out.push('[');
+            if core.is_empty() || marks.is_empty() || core.as_bytes().contains(&b'\n') {
+                out.push_str(core);
+            } else {
+                out.push_str(marks);
+                out.push_str(core);
+                out.push_str(marks);
+            }
+            out.push_str("](");
+            if url.as_bytes().iter().any(|&b| b == b' ' || b == b')') {
+                out.push_str(&url.replace(' ', "%20").replace(')', "%29"));
+            } else {
+                out.push_str(url);
+            }
+            out.push(')');
+        } else if core.is_empty() || marks.is_empty() || core.as_bytes().contains(&b'\n') {
+            out.push_str(core);
+        } else {
+            out.push_str(marks);
+            out.push_str(core);
+            out.push_str(marks);
+        }
         out.push_str(trail);
         i = j;
     }
     out
 }
 
-fn finish_paragraph(ctx: &mut Ctx<'_>, props: ParaProps, segs: &[Seg], out: &mut Vec<Block>) {
+/// 单纯文本片段单遍直出快路径（无格式/无链接/非 raw）：省去 `inline` 临时缓冲与多余分配。
+#[inline]
+fn single_plain_squeezed(s: &str) -> String {
+    if scan::is_clean_plain_prose(s.as_bytes()) {
+        return s.to_owned();
+    }
+    if scan::find_md_escape(s.as_bytes()).is_none() {
+        return squeeze(s);
+    }
+    let mut esc = String::with_capacity(s.len() + 8);
+    escape_into(&mut esc, s);
+    let mut out = String::with_capacity(esc.len());
+    squeeze_into(&mut out, &esc);
+    out
+}
+
+fn finish_paragraph(
+    ctx: &mut Ctx<'_>,
+    props: ParaProps<'_>,
+    segs: &[Seg<'_>],
+    out: &mut Vec<Block>,
+) {
+    if segs.is_empty() {
+        return;
+    }
     let style = props.style.as_deref().or(ctx.default_style.as_deref());
     let level = match props.outline {
         Some(o) if o < 9 => Some(o + 1),
         _ => style.and_then(|s| ctx.styles.heading_level(s)),
     };
+    let fast_plain = segs.len() == 1
+        && !segs[0].raw
+        && !segs[0].bold
+        && !segs[0].italic
+        && segs[0].link.is_none();
+
     if let Some(level) = level {
-        let text = crate::md::squeeze(&inline(segs, true)).replace('\n', " ");
+        let mut text = if fast_plain {
+            single_plain_squeezed(&segs[0].text)
+        } else {
+            squeeze(&inline(segs, true))
+        };
+        if text.as_bytes().contains(&b'\n') {
+            text = text.replace('\n', " ");
+        }
         if !text.is_empty() {
             out.push(Block::Heading(level.min(6), text));
         }
         return;
     }
-    let text = crate::md::squeeze(&inline(segs, false));
+    let mut text = if fast_plain {
+        single_plain_squeezed(&segs[0].text)
+    } else {
+        squeeze(&inline(segs, false))
+    };
     if text.is_empty() {
         return;
     }
-    let text = text.replace('\n', "\\\n");
-    let num = props
-        .num
-        .or_else(|| style.and_then(|s| ctx.styles.numbering(s)));
+    if text.as_bytes().contains(&b'\n') {
+        text = text.replace('\n', "\\\n");
+    }
+    let num: Option<(&str, u8)> = match &props.num {
+        Some((id, lvl)) => Some((id.as_ref(), *lvl)),
+        None => style.and_then(|s| ctx.styles.numbering(s)),
+    };
     if let Some((id, ilvl)) = num
-        && let Some((ordered, number)) = ctx.numbering.next(&id, ilvl)
+        && let Some((ordered, number)) = ctx.numbering.next(id, ilvl)
     {
         out.push(Block::Item {
             level: ilvl.min(8),
@@ -434,9 +557,9 @@ fn finish_paragraph(ctx: &mut Ctx<'_>, props: ParaProps, segs: &[Seg], out: &mut
 mod tests {
     use super::*;
 
-    fn seg(text: &str, bold: bool, italic: bool) -> Seg {
+    fn seg(text: &'static str, bold: bool, italic: bool) -> Seg<'static> {
         Seg {
-            text: text.into(),
+            text: Cow::Borrowed(text),
             bold,
             italic,
             ..Seg::default()
@@ -454,7 +577,7 @@ mod tests {
         assert_eq!(inline(&s, false), "Hello **bold text** *and \\*star\\**");
         assert_eq!(inline(&s, true), "Hello bold text and \\*star\\*");
         let link = Seg {
-            text: "site".into(),
+            text: Cow::Borrowed("site"),
             link: Some("https://e.com/a b".into()),
             ..Seg::default()
         };

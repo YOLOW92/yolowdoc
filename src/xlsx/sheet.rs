@@ -1,30 +1,52 @@
 //! 工作表（worksheet，ECMA-376 18.3）：流式读单元格，只留有内容的，最后排成表。
 
+use std::borrow::Cow;
+
 use super::Book;
 use super::pivot::{Area, format_at};
 use crate::md::Grid;
-use crate::xml::{Reader, Tok, local_name};
+use crate::xml::{FastXlsx, Reader, Tok, local_name};
 use crate::{Error, Options, budget};
 
 /// 表里连续这么多个空行以上就不再原样输出（稀疏的大表）。
 const MAX_EMPTY_RUN: u32 = 1000;
 
 #[derive(Clone, Copy)]
+enum CellKind {
+    Num,
+    Shared,
+    InlineStr,
+    Bool,
+    Text,
+}
+
+#[derive(Clone, Copy)]
 enum CellVal {
+    /// 预归一化共享字符串下标（零扫描直拷）。
     Shared(u32),
+    /// 保证不含空白/换行/`|` 的纯展示串（数值 General / 布尔），零扫描直拷。
+    PlainRange(u32, u32),
+    /// 需经 `md::cell_into` 归一化的字符串范围。
     Range(u32, u32),
     Bool(bool),
 }
 
-impl CellVal {
-    fn as_str<'a>(self, shared: &'a [String], owned: &'a str) -> &'a str {
-        match self {
-            CellVal::Shared(i) => shared.get(i as usize).map_or("", String::as_str),
-            CellVal::Range(a, b) => &owned[a as usize..b as usize],
-            CellVal::Bool(true) => "TRUE",
-            CellVal::Bool(false) => "FALSE",
-        }
+/// 快速解析纯 ASCII 无符号 32 位整数（跳过 `str::parse` 通用路径）。
+#[inline(always)]
+fn parse_u32_fast(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 10 {
+        return s.trim().parse().ok();
     }
+    let mut v = 0u64;
+    for &c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return s.trim().parse().ok();
+        }
+        v = v * 10 + u64::from(d);
+    }
+    u32::try_from(v).ok()
 }
 
 /// 读一个工作表，返回表格（第一行是表头）。`budget` 是剩下可输出的单元格数，用完就截断并警告。
@@ -37,155 +59,242 @@ pub(super) fn read(
     warnings: &mut Vec<String>,
 ) -> Result<Grid, Error> {
     let max_cols = opts.limits.max_columns as u32;
-    let mut cells: Vec<(u32, u32, CellVal)> = Vec::new();
-    let mut owned_text = String::new();
-    let mut v_buf = String::new();
+    let mut cells: Vec<(u32, u32, CellVal)> =
+        Vec::with_capacity((xml.len() / 48).min(*budget).min(1 << 18));
+    let mut owned_text = String::with_capacity((xml.len() / 8).min(2 << 20));
     let mut inline_buf = String::new();
     let mut row = 0u32;
     let mut col = 0u32;
     let mut dropped_cols = false;
     let mut truncated = false;
-    // 隐藏的列（cols/col@hidden）和行（row@hidden）：用户在表格软件里看不到，不输出
+    let mut is_sorted = true;
+    let mut prev_coord = (0u32, 0u32);
+    let mut c0 = u32::MAX;
+    let mut c1 = 0u32;
+    let mut est_grid_bytes = 0usize;
+
     let mut hidden_cols: Vec<(u32, u32)> = Vec::new();
     let mut hidden_row = false;
     let mut hidden_rows: Vec<u32> = Vec::new();
     let mut unbilled = 0usize;
     let mut r = Reader::new(xml);
-    while let Some(t) = r.next()? {
-        let Tok::Start(name, a) = t else { continue };
-        match local_name(name) {
-            "col" => {
-                if flag(a.get("hidden").as_deref())
-                    && let (Some(lo), Some(hi)) = (
-                        a.get("min").and_then(|v| v.parse().ok()),
-                        a.get("max").and_then(|v| v.parse().ok()),
-                    )
-                {
-                    hidden_cols.push((lo, hi));
-                }
-            }
-            "row" => {
-                row = a.get("r").and_then(|v| v.parse().ok()).unwrap_or(row + 1);
-                col = 0;
-                hidden_row = flag(a.get("hidden").as_deref());
-                if hidden_row {
-                    hidden_rows.push(row);
-                }
-                if row.is_multiple_of(4096) {
-                    crate::check_deadline(opts)?;
-                }
-            }
-            "c" => {
-                #[derive(Clone, Copy)]
-                enum CellKind {
-                    Num,
-                    Shared,
-                    InlineStr,
-                    Bool,
-                    Text,
-                }
-                let mut pos = None;
-                let mut kind = CellKind::Num;
-                let mut style: usize = 0;
-                for (k, raw_val) in a.raw() {
-                    match local_name(k) {
-                        "r" => {
-                            let val = crate::xml::unescape(raw_val);
-                            pos = cell_ref(&val);
-                        }
-                        "t" => {
-                            let val = crate::xml::unescape(raw_val);
-                            kind = match val.as_ref() {
-                                "s" => CellKind::Shared,
-                                "inlineStr" => CellKind::InlineStr,
-                                "b" => CellKind::Bool,
-                                "e" | "str" | "d" => CellKind::Text,
-                                _ => CellKind::Num,
-                            };
-                        }
-                        "s" => {
-                            let val = crate::xml::unescape(raw_val);
-                            style = val.parse().unwrap_or(0);
-                        }
-                        _ => {}
+    loop {
+        let (rr, cc, kind, style, v_cow, inline_str): (
+            u32,
+            u32,
+            CellKind,
+            usize,
+            Cow<'_, str>,
+            &str,
+        ) = if let Some(fast) = r.try_fast_xlsx() {
+            match fast {
+                FastXlsx::Row { r: r_attr, hidden } => {
+                    row = r_attr.and_then(parse_u32_fast).unwrap_or(row + 1);
+                    col = 0;
+                    hidden_row = hidden;
+                    if hidden_row {
+                        hidden_rows.push(row);
                     }
-                }
-                let (rr, cc) = pos.unwrap_or((row, col + 1));
-                row = rr;
-                col = cc;
-                cell_content_into(&mut r, &mut v_buf, &mut inline_buf)?;
-                if hidden_row || hidden_cols.iter().any(|&(lo, hi)| (lo..=hi).contains(&cc)) {
+                    if row.is_multiple_of(4096) {
+                        crate::check_deadline(opts)?;
+                    }
                     continue;
                 }
-                if cc > max_cols {
-                    dropped_cols = true;
+                FastXlsx::Cell {
+                    r: r_attr,
+                    t: t_attr,
+                    s: s_attr,
+                    v,
+                } => {
+                    let pos = r_attr.and_then(cell_ref);
+                    let kind = match t_attr {
+                        None => CellKind::Num,
+                        Some("s") => CellKind::Shared,
+                        Some("inlineStr") => CellKind::InlineStr,
+                        Some("b") => CellKind::Bool,
+                        Some("e" | "str" | "d") => CellKind::Text,
+                        _ => CellKind::Num,
+                    };
+                    let style = s_attr.and_then(parse_u32_fast).unwrap_or(0) as usize;
+                    let (rr, cc) = pos.unwrap_or((row, col + 1));
+                    row = rr;
+                    col = cc;
+                    (rr, cc, kind, style, Cow::Borrowed(v), "")
+                }
+            }
+        } else {
+            let Some(t) = r.next()? else { break };
+            let Tok::Start(name, a) = t else { continue };
+            match local_name(name) {
+                "c" => {
+                    let mut pos = None;
+                    let mut kind = CellKind::Num;
+                    let mut style: usize = 0;
+                    for (k, raw_val) in a.raw() {
+                        match local_name(k) {
+                            "r" => {
+                                if !raw_val.as_bytes().contains(&b'&') {
+                                    pos = cell_ref(raw_val);
+                                } else {
+                                    let val = crate::xml::unescape(raw_val);
+                                    pos = cell_ref(&val);
+                                }
+                            }
+                            "t" => {
+                                let val: Cow<'_, str> = if !raw_val.as_bytes().contains(&b'&') {
+                                    Cow::Borrowed(raw_val)
+                                } else {
+                                    crate::xml::unescape(raw_val)
+                                };
+                                kind = match val.as_ref() {
+                                    "s" => CellKind::Shared,
+                                    "inlineStr" => CellKind::InlineStr,
+                                    "b" => CellKind::Bool,
+                                    "e" | "str" | "d" => CellKind::Text,
+                                    _ => CellKind::Num,
+                                };
+                            }
+                            "s" => {
+                                style = if !raw_val.as_bytes().contains(&b'&') {
+                                    parse_u32_fast(raw_val).unwrap_or(0) as usize
+                                } else {
+                                    crate::xml::unescape(raw_val).parse().unwrap_or(0)
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                    let (rr, cc) = pos.unwrap_or((row, col + 1));
+                    row = rr;
+                    col = cc;
+                    let v_cow = cell_content_cow(&mut r, &mut inline_buf)?;
+                    (rr, cc, kind, style, v_cow, inline_buf.as_str())
+                }
+                "row" => {
+                    row = a.get_raw("r").and_then(parse_u32_fast).unwrap_or(row + 1);
+                    col = 0;
+                    hidden_row = flag(a.get_raw("hidden"));
+                    if hidden_row {
+                        hidden_rows.push(row);
+                    }
+                    if row.is_multiple_of(4096) {
+                        crate::check_deadline(opts)?;
+                    }
                     continue;
                 }
-                let (val, text_len) = match kind {
-                    CellKind::Shared => {
-                        let Some(s_val) = v_buf
-                            .trim()
-                            .parse::<u32>()
-                            .ok()
-                            .and_then(|i| book.shared.get(i as usize).map(|s| (i, s)))
-                        else {
-                            continue;
-                        };
-                        if s_val.1.trim().is_empty() {
-                            continue;
-                        }
-                        (CellVal::Shared(s_val.0), s_val.1.len())
+                "col" => {
+                    if flag(a.get("hidden").as_deref())
+                        && let (Some(lo), Some(hi)) = (
+                            a.get("min").and_then(|v| v.parse().ok()),
+                            a.get("max").and_then(|v| v.parse().ok()),
+                        )
+                    {
+                        hidden_cols.push((lo, hi));
                     }
-                    CellKind::InlineStr => {
-                        if inline_buf.trim().is_empty() {
-                            continue;
-                        }
-                        let start = owned_text.len() as u32;
-                        owned_text.push_str(&inline_buf);
-                        let end = owned_text.len() as u32;
-                        (CellVal::Range(start, end), (end - start) as usize)
-                    }
-                    CellKind::Bool => {
-                        let b = v_buf.trim() == "1";
-                        (CellVal::Bool(b), if b { 4 } else { 5 })
-                    }
-                    CellKind::Text => {
-                        if v_buf.trim().is_empty() {
-                            continue;
-                        }
-                        let start = owned_text.len() as u32;
-                        owned_text.push_str(&v_buf);
-                        let end = owned_text.len() as u32;
-                        (CellVal::Range(start, end), (end - start) as usize)
-                    }
-                    CellKind::Num if v_buf.is_empty() => continue,
-                    CellKind::Num => {
-                        let start = owned_text.len();
-                        book.number_into(&v_buf, style, format_at(pivots, rr, cc), &mut owned_text);
-                        if owned_text[start..].trim().is_empty() {
-                            owned_text.truncate(start);
-                            continue;
-                        }
-                        let end = owned_text.len();
-                        (CellVal::Range(start as u32, end as u32), end - start)
-                    }
+                    continue;
+                }
+                "mergeCells" | "conditionalFormatting" | "dataValidations" | "extLst" => {
+                    r.skip()?;
+                    continue;
+                }
+                _ => continue,
+            }
+        };
+
+        if hidden_row
+            || (!hidden_cols.is_empty()
+                && hidden_cols.iter().any(|&(lo, hi)| (lo..=hi).contains(&cc)))
+        {
+            continue;
+        }
+        if cc > max_cols {
+            dropped_cols = true;
+            continue;
+        }
+        let (val, text_len, out_len) = match kind {
+            CellKind::Shared => {
+                let Some(idx) = parse_u32_fast(&v_cow) else {
+                    continue;
                 };
-                if cells.len() >= *budget {
-                    truncated = true;
-                    break;
+                let Some((cell_s, raw_len, non_empty)) = book.shared.get(idx as usize) else {
+                    continue;
+                };
+                if !non_empty {
+                    continue;
                 }
-                unbilled += text_len;
-                cells.push((rr, cc, val));
-                if unbilled >= budget::BATCH {
-                    let ok = budget::spend(unbilled);
-                    unbilled = 0;
-                    if !ok {
-                        break;
-                    }
-                }
+                (CellVal::Shared(idx), raw_len, cell_s.len())
             }
-            "mergeCells" | "conditionalFormatting" | "dataValidations" | "extLst" => r.skip()?,
-            _ => {}
+            CellKind::InlineStr => {
+                if inline_str.trim().is_empty() {
+                    continue;
+                }
+                let start = owned_text.len() as u32;
+                owned_text.push_str(inline_str);
+                let end = owned_text.len() as u32;
+                let n = (end - start) as usize;
+                (CellVal::Range(start, end), n, n)
+            }
+            CellKind::Bool => {
+                let b = v_cow.trim() == "1";
+                let n = if b { 4 } else { 5 };
+                (CellVal::Bool(b), n, n)
+            }
+            CellKind::Text => {
+                if v_cow.trim().is_empty() {
+                    continue;
+                }
+                let start = owned_text.len() as u32;
+                owned_text.push_str(&v_cow);
+                let end = owned_text.len() as u32;
+                let n = (end - start) as usize;
+                (CellVal::Range(start, end), n, n)
+            }
+            CellKind::Num if v_cow.is_empty() => continue,
+            CellKind::Num => {
+                let start = owned_text.len();
+                let pivot_fmt = if pivots.is_empty() {
+                    None
+                } else {
+                    format_at(pivots, rr, cc)
+                };
+                let plain = book.number_into(&v_cow, style, pivot_fmt, &mut owned_text);
+                let end = owned_text.len();
+                if end == start || (!plain && owned_text[start..end].trim().is_empty()) {
+                    owned_text.truncate(start);
+                    continue;
+                }
+                let n = end - start;
+                let cv = if plain {
+                    CellVal::PlainRange(start as u32, end as u32)
+                } else {
+                    CellVal::Range(start as u32, end as u32)
+                };
+                (cv, n, n)
+            }
+        };
+        if cells.len() >= *budget {
+            truncated = true;
+            break;
+        }
+        if (rr, cc) < prev_coord {
+            is_sorted = false;
+        }
+        prev_coord = (rr, cc);
+        if cc < c0 {
+            c0 = cc;
+        }
+        if cc > c1 {
+            c1 = cc;
+        }
+        unbilled += text_len;
+        est_grid_bytes += out_len;
+        cells.push((rr, cc, val));
+        if unbilled >= budget::BATCH {
+            let ok = budget::spend(unbilled);
+            unbilled = 0;
+            if !ok {
+                break;
+            }
         }
     }
     if unbilled > 0 {
@@ -199,9 +308,10 @@ pub(super) fn read(
     if cells.is_empty() {
         return Ok(Grid::default());
     }
-    // 去掉隐藏的行列后，后面的往前挪，表里不留空行空列
     if !hidden_cols.is_empty() || !hidden_rows.is_empty() {
         hidden_rows.sort_unstable();
+        c0 = u32::MAX;
+        c1 = 0;
         for c in &mut cells {
             let shift: u32 = hidden_cols
                 .iter()
@@ -209,14 +319,23 @@ pub(super) fn read(
                 .sum();
             c.1 -= shift.min(c.1 - 1);
             c.0 -= hidden_rows.partition_point(|&r| r < c.0) as u32;
+            if c.1 < c0 {
+                c0 = c.1;
+            }
+            if c.1 > c1 {
+                c1 = c.1;
+            }
         }
+        is_sorted = false;
     }
-    let c0 = cells.iter().map(|c| c.1).min().unwrap_or(1);
-    let c1 = cells.iter().map(|c| c.1).max().unwrap_or(1);
     let width = (c1 - c0 + 1) as usize;
-    cells.sort_by_key(|c| (c.0, c.1));
+    if !is_sorted {
+        cells.sort_by_key(|c| (c.0, c.1));
+    }
 
     let mut grid = Grid::default();
+    let est_rows = (cells.len() / width.max(1)).max(1);
+    grid.reserve(est_grid_bytes, cells.len().min(*budget), est_rows);
     let mut last_row = 0u32;
     let mut skipped = 0u64;
     let mut cut = false;
@@ -238,9 +357,7 @@ pub(super) fn read(
                         break;
                     }
                     *budget -= width;
-                    for _ in 0..width {
-                        grid.push_cell("");
-                    }
+                    grid.push_empty_cells(width);
                     grid.end_row();
                 }
             }
@@ -254,21 +371,26 @@ pub(super) fn read(
         let mut j = idx;
         while j < row_end {
             let cc = cells[j].1;
-            // 同坐标覆盖：保留后出现的单元格
             while j + 1 < row_end && cells[j + 1].1 == cc {
                 j += 1;
             }
-            while cur_c < cc {
-                grid.push_cell("");
-                cur_c += 1;
+            if cur_c < cc {
+                grid.push_empty_cells((cc - cur_c) as usize);
             }
-            grid.push_cell(cells[j].2.as_str(&book.shared, &owned_text));
+            match cells[j].2 {
+                CellVal::Shared(i) => grid.push_raw_cell(book.shared.cell_str(i)),
+                CellVal::PlainRange(a, b) => {
+                    grid.push_raw_cell(&owned_text[a as usize..b as usize])
+                }
+                CellVal::Range(a, b) => grid.push_cell(&owned_text[a as usize..b as usize]),
+                CellVal::Bool(true) => grid.push_raw_cell("TRUE"),
+                CellVal::Bool(false) => grid.push_raw_cell("FALSE"),
+            }
             cur_c = cc + 1;
             j += 1;
         }
-        while cur_c <= c1 {
-            grid.push_cell("");
-            cur_c += 1;
+        if cur_c <= c1 {
+            grid.push_empty_cells((c1 - cur_c + 1) as usize);
         }
         grid.end_row();
         last_row = rr;
@@ -288,22 +410,21 @@ pub(super) fn read(
     Ok(grid)
 }
 
+#[inline(always)]
 fn flag(v: Option<&str>) -> bool {
     matches!(v, Some("1" | "true"))
 }
 
-/// 单元格里的值 `v` 和行内字符串 `is`（刚读到 `c` 的开始标签），复用调用方缓冲区。公式 `f` 不要。
-fn cell_content_into(r: &mut Reader<'_>, v: &mut String, inline: &mut String) -> Result<(), Error> {
-    v.clear();
+/// 单元格里的值 `v`（零拷贝借用）和行内字符串 `is`（复用调用方缓冲区）。公式 `f` 不要。
+#[inline]
+fn cell_content_cow<'a>(r: &mut Reader<'a>, inline: &mut String) -> Result<Cow<'a, str>, Error> {
     inline.clear();
+    let mut v: Cow<'a, str> = Cow::Borrowed("");
     let mut depth = 1;
     while let Some(t) = r.next()? {
         match t {
             Tok::Start(n, _) => match local_name(n) {
-                "v" => {
-                    v.clear();
-                    r.text_until_end_into(v)?;
-                }
+                "v" => v = r.text_until_end_cow()?,
                 "t" => r.text_until_end_into(inline)?,
                 "f" | "rPh" | "extLst" => r.skip()?,
                 _ => depth += 1,
@@ -317,20 +438,40 @@ fn cell_content_into(r: &mut Reader<'_>, v: &mut String, inline: &mut String) ->
             Tok::Text(_) => {}
         }
     }
-    Ok(())
+    Ok(v)
 }
 
 /// `AB12` → (行 12, 列 28)。
+#[inline]
 pub(super) fn cell_ref(s: &str) -> Option<(u32, u32)> {
-    let letters = s.bytes().take_while(u8::is_ascii_alphabetic).count();
-    if letters == 0 || letters > 3 {
+    let b = s.as_bytes();
+    let mut col = 0u32;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        let upper = c & !0x20;
+        if upper.is_ascii_uppercase() && c.is_ascii_alphabetic() {
+            if i == 3 {
+                return None;
+            }
+            col = col * 26 + u32::from(upper - b'A' + 1);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i == 0 || i == b.len() {
         return None;
     }
-    let col = s[..letters].bytes().fold(0u32, |n, b| {
-        n * 26 + u32::from(b.to_ascii_uppercase() - b'A' + 1)
-    });
-    let row = s[letters..].parse().ok()?;
-    Some((row, col))
+    let mut row = 0u64;
+    for &c in &b[i..] {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        row = row * 10 + u64::from(d);
+    }
+    Some((u32::try_from(row).ok()?, col))
 }
 
 #[cfg(test)]

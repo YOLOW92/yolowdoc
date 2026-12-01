@@ -4,10 +4,12 @@
 //! 炸弹防护：嵌套层数、文件总数、累计解压字节数都是整次转换共享的（线程局部，内层压缩包接着用同一份额度），
 //! 再加上输出预算和请求的截止时间。超限时已经转出的部分照常返回，并写明警告。
 
+use std::borrow::Cow;
 use std::cell::Cell;
+use std::fmt::Write as _;
 
 use crate::compress::{bzip2, sevenz, xz};
-use crate::md::{self, Block};
+use crate::md::{self, Block, Grid};
 use crate::{Converted, Error, Options, budget, check_deadline, tar, zip};
 
 /// 嵌套层数上限（最外层算 1）：压缩包里的压缩包到第三层为止。
@@ -63,7 +65,7 @@ pub(crate) fn take_member() -> bool {
 
 /// 一个待处理的文件：字节要么借自外层，要么刚解压出来。
 struct Member<'a> {
-    path: String,
+    path: Cow<'a, str>,
     size: u64,
     read: Source<'a>,
 }
@@ -99,7 +101,7 @@ pub(crate) fn convert(bytes: &[u8], opts: &Options<'_>) -> Result<Converted, Err
         let members = files
             .iter()
             .map(|(path, data)| Member {
-                path: path.clone(),
+                path: Cow::Borrowed(path.as_str()),
                 size: data.len() as u64,
                 read: Source::Borrowed(data),
             })
@@ -112,7 +114,7 @@ pub(crate) fn convert(bytes: &[u8], opts: &Options<'_>) -> Result<Converted, Err
             .names()
             .filter(|(name, _)| !name.ends_with('/'))
             .map(|(name, size)| Member {
-                path: name.to_owned(),
+                path: Cow::Borrowed(name),
                 size,
                 read: Source::Zip(&z),
             })
@@ -146,7 +148,9 @@ fn is_zstd(bytes: &[u8]) -> bool {
 
 #[cfg(feature = "zstd")]
 fn decompress_zstd(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    yolowzstd::decompress(bytes, limit).map_err(|e| match e {
+    // 启用 yolowzstd 0.3.1 多核自适应并行解码（单帧/小输入自动走零状态快速路径，多帧自动跨核并发）
+    let opts = yolowzstd::DecompressOptions::new().with_threads(0);
+    yolowzstd::decompress_with(bytes, &opts, limit).map_err(|e| match e {
         yolowzstd::Error::TooLarge => Error::TooLarge("decompressed size"),
         yolowzstd::Error::Unsupported(msg) => Error::Unsupported(msg.into()),
         yolowzstd::Error::Corrupt(msg) => Error::Malformed(format!("zstd: {msg}")),
@@ -171,8 +175,11 @@ fn from_compressed(
     if tar::looks_like_tar(data) {
         return from_tar(data, opts);
     }
-    let textual = !data[..data.len().min(8 << 10)].contains(&0);
-    let path = name.unwrap_or_else(|| if textual { "data.txt" } else { "data" }.into());
+    let textual = memchr::memchr(0, &data[..data.len().min(8 << 10)]).is_none();
+    let path = match name {
+        Some(n) => Cow::Owned(n),
+        None => Cow::Borrowed(if textual { "data.txt" } else { "data" }),
+    };
     let member = Member {
         path,
         size: data.len() as u64,
@@ -187,7 +194,7 @@ fn from_tar(bytes: &[u8], opts: &Options<'_>) -> Result<Converted, Error> {
         .into_iter()
         .map(|e| Member {
             size: e.data.len() as u64,
-            path: e.path,
+            path: Cow::Owned(e.path),
             read: Source::Borrowed(e.data),
         })
         .collect();
@@ -214,13 +221,17 @@ fn render(
     opts: &Options<'_>,
 ) -> Result<Converted, Error> {
     members.retain(|m| !is_noise(&m.path));
-    members.sort_by(|a, b| a.path.cmp(&b.path));
+    members.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let total = members.len();
-    let mut rows = vec![vec![
-        "File".to_owned(),
-        "Size".to_owned(),
-        "Result".to_owned(),
-    ]];
+    let mut grid = Grid::default();
+    if total > 0 {
+        grid.reserve(total * 32 + 16, (total + 1) * 3, total + 1);
+        grid.push_raw_cell("File");
+        grid.push_raw_cell("Size");
+        grid.push_raw_cell("Result");
+        grid.end_row();
+    }
+    let mut size_buf = String::with_capacity(20);
     let mut sections: Vec<Block> = Vec::new();
     let (mut converted, mut stopped) = (0usize, None);
     for m in &members {
@@ -248,15 +259,16 @@ fn render(
             converted += usize::from(ok);
             result
         };
-        rows.push(vec![
-            md::escape(&m.path),
-            human_size(m.size),
-            result.to_owned(),
-        ]);
+        grid.push_escaped_cell(&m.path);
+        size_buf.clear();
+        human_size_into(m.size, &mut size_buf);
+        grid.push_raw_cell(&size_buf);
+        grid.push_raw_cell(result);
+        grid.end_row();
     }
     let mut blocks = Vec::with_capacity(sections.len() + 1);
     if total > 0 {
-        blocks.push(Block::Table(rows));
+        blocks.push(Block::Grid(grid));
     }
     blocks.append(&mut sections);
     Ok(Converted {
@@ -309,18 +321,18 @@ fn member(
     let owned;
     let data: &[u8] = match m.read {
         Source::Borrowed(d) => d,
-        Source::Zip(z) => match z.read(&m.path) {
+        Source::Zip(z) => match z.read_cow(&m.path) {
             Ok(Some(d)) => {
                 BYTES_LEFT.set(BYTES_LEFT.get().saturating_sub(d.len() as u64));
                 owned = d;
-                &owned
+                owned.as_ref()
             }
             Ok(None) => return ("failed: missing", false),
             Err(Error::Encrypted) => return ("skipped: encrypted", false),
             Err(_) => return ("failed: unreadable", false),
         },
     };
-    let memo = if m.path.to_ascii_lowercase().ends_with(".dbf") {
+    let memo = if m.path.len() >= 4 && m.path[m.path.len() - 4..].eq_ignore_ascii_case(".dbf") {
         memo_of(m, all)
     } else {
         None
@@ -350,11 +362,17 @@ fn member(
     }
 }
 
-fn human_size(n: u64) -> String {
+fn human_size_into(n: u64, out: &mut String) {
     match n {
-        0..=1023 => format!("{n} B"),
-        1024..=1_048_575 => format!("{:.1} KB", n as f64 / 1024.0),
-        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+        0..=1023 => {
+            let _ = write!(out, "{n} B");
+        }
+        1024..=1_048_575 => {
+            let _ = write!(out, "{:.1} KB", n as f64 / 1024.0);
+        }
+        _ => {
+            let _ = write!(out, "{:.1} MB", n as f64 / 1_048_576.0);
+        }
     }
 }
 
@@ -560,6 +578,35 @@ mod tests {
                 Format::Archive,
                 &Options::default()
             ),
+            Err(Error::Malformed(_))
+        ));
+
+        // 多帧拼接 Zstd（触发 yolowzstd 0.3.1 多帧并行解码路径）
+        let mut multi_tar = Vec::new();
+        for i in 0..8 {
+            let payload = format!("frame-member-{i}: {}", "payload-".repeat(64));
+            multi_tar.extend(tar::tests::file(
+                &format!("sub/f{i}.txt"),
+                payload.as_bytes(),
+                b'0',
+            ));
+        }
+        multi_tar.extend([0u8; 1024]);
+        let chunk_sz = multi_tar.len().div_ceil(4);
+        let mut multi_zst = Vec::new();
+        for chunk in multi_tar.chunks(chunk_sz) {
+            multi_zst.extend(yolowzstd::compress(chunk, 3));
+        }
+        let d_multi = run(&multi_zst);
+        assert_eq!(d_multi.parts, 8);
+        assert!(d_multi.markdown.contains("frame-member-0:"));
+        assert!(d_multi.markdown.contains("frame-member-7:"));
+
+        // 多帧中混入损坏尾帧必须返回 Malformed
+        let mut bad_multi = yolowzstd::compress(b"ok frame", 1);
+        bad_multi.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0xFF, 0xFF]);
+        assert!(matches!(
+            crate::convert(&bad_multi, Format::Archive, &Options::default()),
             Err(Error::Malformed(_))
         ));
     }

@@ -64,14 +64,10 @@ pub(crate) fn convert(bytes: &[u8], opts: &Options<'_>) -> Result<Converted, Err
 }
 
 fn inflate(raw: &[u8], limit: u64) -> Result<Vec<u8>, Error> {
-    use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_with_limit};
     let max = usize::try_from(limit).unwrap_or(usize::MAX);
-    decompress_to_vec_with_limit(raw, max).map_err(|e| {
-        if matches!(e.status, TINFLStatus::HasMoreOutput) {
-            Error::TooLarge("decompressed size")
-        } else {
-            Error::Malformed("broken HWP section".into())
-        }
+    crate::hw::inflate::inflate_raw(raw, max, raw.len().saturating_mul(4)).map_err(|e| match e {
+        crate::hw::inflate::InflateError::TooLarge => Error::TooLarge("decompressed size"),
+        crate::hw::inflate::InflateError::Corrupt => Error::Malformed("broken HWP section".into()),
     })
 }
 

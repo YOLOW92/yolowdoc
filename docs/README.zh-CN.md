@@ -2,7 +2,7 @@
 
 # yolowdoc
 
-**纯 Rust 文档解析库：生产代码禁用 `unsafe`，零原生 C 依赖。**
+**纯 Rust 硬件自适应加速文档解析库，零原生 C 依赖。**
 
 [**English**](../README.md) · [**简体中文**](README.zh-CN.md) · [**更新日志**](../CHANGELOG.md)
 
@@ -15,15 +15,15 @@
 
 `yolowdoc` 是一个从 PageSift 独立拆出并以 **MIT 协议**开源的纯 Rust 文档转 Markdown 库，覆盖办公文档、OpenDocument 套件、电子书、邮件、数据库、压缩包、结构化文本与源代码，并提供基于文件内容的 `Format::detect` 识别以及可配置的资源预算和截止时间控制（`Limits`、`Options::deadline`）。
 
-项目生产代码启用 `#![cfg_attr(not(test), forbid(unsafe_code))]`，无需 C 工具链（`cc`、`bindgen` 或本地 C 动态库），支持 Rust `1.89+`（`edition = "2024"`）。核心容器与格式读取器（ZIP 中央目录、禁止外部实体展开的 XML、OLE/CFB、BIFF8、tar、LZMA/LZMA2、xz、bzip2、7z、SQLite B-tree）由本项目直接实现，配合纯 Rust 第三方依赖：`miniz_oxide`（Deflate）、`memchr`、`encoding_rs`、`sha2`、`serde_json`，以及可选的 `yolowsyntax` 和 `yolowzstd`。
+项目无需 C 工具链（`cc`、`bindgen` 或本地 C 动态库），支持 Rust `1.89+`（`edition = "2024"`），并在硬件加速内核中严格执行 `#![deny(unsafe_op_in_unsafe_fn)]`、运行时 CPU 指令集分派（x86-64 AVX2/SSE4.1/SSSE3/SSE2/PCLMULQDQ/SHA-NI、AArch64 NEON/CRC32/SHA2）以及按位一致的可移植标量回退与 Linux `PROT_NONE` 守卫页验证。核心容器、解压、哈希与格式读取器（ZIP 中央目录、RFC 1951 Inflate、ISO-3309 CRC-32、FIPS 180-4 SHA-256、禁止外部实体展开的 XML、OLE/CFB、BIFF8、tar、LZMA/LZMA2、xz、bzip2、7z、SQLite B-tree）全部内置于本 crate，仅保留极简运行时依赖：`memchr`、`encoding_rs`、`serde_json`，以及可选的 `yolowsyntax` 和 `yolowzstd`。
 
 ---
 
 ## 核心特点
 
-- **纯 Rust、零原生 C 依赖**：可在标准 Cargo 环境下直接编译（`edition = "2024"`，MSRV `1.89`）；`yolowdoc` 自身生产代码严格执行 `#![cfg_attr(not(test), forbid(unsafe_code))]`。
-- **XLSX 内存与分配优化（`0.1.1`）**：采用紧凑 `CellVal` 枚举按索引引用 shared strings（避免重复克隆共享字符串）、连续文本存储、XML 读取缓冲区复用（`text_until_end_into`）、`"General"` 数值格式快路径、紧凑 `Grid` 表格存储与渲染，并按批检查输出预算以降低中间分配开销。
-- **ZIP 完整性与边界防护**：在 `Zip::read()` 阶段执行 ISO-3309 CRC-32 校验并统一归一化前导斜杠与大小写索引；限制畸形循环 OLE DIFAT 链、TNEF/LZFu 预分配大小，并对 SQLite 记录长度做溢出检查。
+- **纯 Rust、零原生 C 依赖与运行时 ISA 硬件加速（`0.2.0`）**：可在标准 Cargo 环境下直接编译（`edition = "2024"`，MSRV `1.89`）。通过无锁 `AtomicU8` 运行时特性分派调用自研 CRC-32（Gopal 等人 PCLMULQDQ / ARMv8 CRC32）、RFC 1951 Inflate（64-bit Variant-4 位缓冲 + 自适应根表规范哈夫曼 + 宽拷贝）、SHA-256（8 轮展开 8 路 AVX2 多缓冲 / SHA-NI / ARMv8 SHA2 / 4 路 SSE2 & NEON）、UTF-8/UTF-16 校验与解码（Keiser–Lemire）以及 2-nibble `vpshufb`/`vqtbl1q_u8` 零假阳性扫描器（Langdale–Lemire），全路径具备标量回退与 `PROT_NONE` 守卫页零越界读验证。
+- **高吞吐 Office、CSV、SQLite 与媒体流水线**：OOXML 表格与段落字节级 XML 热路径直出与 100% 精确兜底、Matula（1968）定理 `"General"` 数值零解析快路径、双窗口 O(1) CSV 恒等单元格位图分类与受限 `Grid` 渲染、零拷贝 `Zip::read_cow` 与扁平开放寻址 ASCII 目录索引、SQLite 流式直写 `Grid` 解码以及 8 路批量 SHA-256 媒体摘要。
+- **ZIP 完整性与边界防护**：在 `Zip::read()` / `Zip::read_cow()` 阶段执行 ISO-3309 CRC-32 校验并统一归一化前导斜杠与大小写索引；限制畸形循环 OLE DIFAT 链、TNEF/LZFu 预分配大小，并对 SQLite 记录长度做溢出检查。
 - **确定性 BOM 与预解码文本入口**：对文本类格式及 CSV/TSV 自动解码 UTF-8 BOM 与 UTF-16 LE/BE BOM；若调用方已知字符集并提前完成转码，可直接调用 `convert_text()` 和 `convert_csv_text()` 传入 UTF-8 字符串。
 - **可组合回调与媒体提取**：通过 `Options::html` 与 `Options::member` 解耦 HTML 转 Markdown 和嵌套归档/附件递归转换，并通过 `media()` / `media_bytes()` 独立检查与提取内嵌图片。
 
@@ -48,14 +48,14 @@
 
 ```toml
 [dependencies]
-yolowdoc = "0.1"
+yolowdoc = "0.2"
 ```
 
 如果仅需部分可选功能（例如不引入 [`yolowsyntax`](https://crates.io/crates/yolowsyntax) 内嵌的语言语法表，仅保留 Zstandard 解压支持）：
 
 ```toml
 [dependencies]
-yolowdoc = { version = "0.1", default-features = false, features = ["zstd"] }
+yolowdoc = { version = "0.2", default-features = false, features = ["zstd"] }
 ```
 
 ---
@@ -136,8 +136,8 @@ fn run_with_hooks(bytes: &[u8], filename: &str) -> Result<(), Error> {
 
 | Feature | 默认 | 说明 |
 |---|---|---|
-| `syntax` | 开启 | 启用 [`yolowsyntax`](https://crates.io/crates/yolowsyntax) `0.1.2`，对源代码文件按顶层函数/类分段并写入符号和导入元数据；关闭后直接输出带语言标识的代码块，省略内嵌语法表。 |
-| `zstd` | 开启 | 启用 [`yolowzstd`](https://crates.io/crates/yolowzstd) `0.1.2`，在共享 `Limits` 配额下解压 `.zst`、`.zstd` 与 `.tar.zst`/`.tzst` 压缩文件。 |
+| `syntax` | 开启 | 启用 [`yolowsyntax`](https://crates.io/crates/yolowsyntax) `0.2.1`（硬件 SIMD 词法/语法加速与直出大纲），对源代码文件按顶层函数/类分段并写入符号和导入元数据；关闭后直接输出带语言标识的代码块，省略内嵌语法表。 |
+| `zstd` | 开启 | 启用 [`yolowzstd`](https://crates.io/crates/yolowzstd) `0.3.1`（SIMD/BMI2/NEON 与多帧并行解码），在共享 `Limits` 配额下解压 `.zst`、`.zstd` 与 `.tar.zst`/`.tzst` 压缩文件。 |
 
 ---
 
@@ -145,33 +145,35 @@ fn run_with_hooks(bytes: &[u8], filename: &str) -> Result<(), Error> {
 
 ### 合成文档基准（`examples/bench.rs`）
 
-- **测试版本**：`yolowdoc 0.1.1`
-- **运行环境**：`Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz`（x86_64），`Linux 7.0.0-43-generic`，`rustc 1.99.0`
+- **测试版本**：`yolowdoc 0.2.0`（同机同口径对比 `yolowdoc 0.1.1`）
+- **运行环境**：`Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz`（x86_64，AVX2/PCLMULQDQ），`Linux 7.0.0-43-generic`，`rustc 1.99.0`
 - **编译与运行条件**：`--release`（`lto = "fat"`、`codegen-units = 1`）、单核绑定（`taskset -c 4`）、预热后采集 25 轮（高耗时大型输入为 5 轮）
-- **吞吐计算口径**：按 `input_bytes / 1024^2 / (p50_ms / 1000)` 以完整输入字节折算；进程 `VmHWM` 为整个 benchmark 进程生命周期内的累计峰值，不代表单份文档的独立进程峰值内存。
+- **吞吐计算口径**：按 `input_bytes / 1024^2 / (p50_ms / 1000)` 以完整输入字节折算；进程 `VmHWM` 为整个 benchmark 进程生命周期内的累计峰值，不代表单份文档的独立进程峰值内存。全部 16 项基线用例的 `out` 输出字节数与 `0.1.1` 按位一致。
 
-| 用例 | 工作负载描述 | 输入大小 | 输出大小 | p50 耗时 | p95 耗时 | 吞吐 |
-|---|---|---|---|---|---|---|
-| `docx_200p` | DOCX 200 段落 | 34,494 B | 25,945 B | 0.170 ms | 0.185 ms | 193.53 MiB/s |
-| `docx_2500p` | DOCX 2,500 段落 | 41,454 B | 326,753 B | 1.910 ms | 1.950 ms | 20.70 MiB/s |
-| `docx_20000p` | DOCX 20,000 段落 | 95,587 B | 2,631,653 B | 15.825 ms | 16.275 ms | 5.76 MiB/s |
-| `xlsx_200x6` | XLSX 200 × 6 单元格 | 8,015 B | 11,017 B | 0.603 ms | 0.632 ms | 12.68 MiB/s |
-| `xlsx_4000x8` | XLSX 4,000 × 8 单元格 | 183,400 B | 308,448 B | 15.212 ms | 15.259 ms | 11.50 MiB/s |
-| `xlsx_5k_rep_512B` | XLSX 5,000 次引用同一 512 B 共享串 | 254,260 B | 2,585,015 B | 4.240 ms | 4.416 ms | 57.19 MiB/s |
-| `xlsx_25000x4` | XLSX 25,000 × 4 单元格 | 603,687 B | 1,176,901 B | 46.726 ms | 60.611 ms | 12.32 MiB/s |
-| `pptx_60s` | PPTX 60 页幻灯片 | 21,503 B | 5,123 B | 0.507 ms | 0.594 ms | 40.41 MiB/s |
-| `pptx_300s` | PPTX 300 页幻灯片 | 106,209 B | 26,567 B | 2.465 ms | 2.481 ms | 41.09 MiB/s |
-| `media_40img` | DOCX 媒体扫描（40 × 16 KiB PNG） | 668,676 B | 40 items | 2.720 ms | 2.752 ms | 234.43 MiB/s |
-| `csv_10000r` | CSV 10,000 行 × 5 列 | 580,399 B | 680,443 B | 2.094 ms | 2.141 ms | 264.36 MiB/s |
-| `csv_1M_rows` | CSV 百万行输入，预算限制下的转换（`max_output_bytes = 16 MiB`、`max_cells = 2,000,000`，每行 5 列） | 64,037,065 B | 16,777,204 B（已截断） | 97.313 ms | 98.006 ms | 627.57 MiB/s* |
-| `sqlite_4800r` | SQLite 4,800 行（内部页 + 叶子 B-tree 页） | 499,712 B | 283,258 B | 1.782 ms | 1.839 ms | 267.47 MiB/s |
-| `zip_200f` | ZIP 200 个文本条目 | 22,312 B | 6,645 B | 0.075 ms | 0.078 ms | 284.05 MiB/s |
-| `tar_200f` | TAR 200 个文本条目 | 205,824 B | 6,645 B | 0.064 ms | 0.069 ms | 3,059.23 MiB/s |
-| `nested_archive_400f` | 嵌套 ZIP + TAR 成员清单（400 个条目；回调未向内层传递 `Options::member`） | 228,346 B | 13,438 B | 0.270 ms | 0.289 ms | 807.08 MiB/s |
+| 用例 | 工作负载描述 | 输入大小 | 输出大小 | `0.1.1` p50 | `0.2.0` p50 | `0.2.0` p95 | `0.2.0` 吞吐 | 加速比 |
+|---|---|---|---|---:|---:|---:|---:|---:|
+| `docx_200p` | DOCX 200 段落 | 34,494 B | 25,945 B | 0.170 ms | 0.032 ms | 0.037 ms | 1,017.63 MiB/s | 5.31× |
+| `docx_2500p` | DOCX 2,500 段落 | 41,454 B | 326,753 B | 1.910 ms | 0.300 ms | 0.393 ms | 131.57 MiB/s | 6.37× |
+| `docx_20000p` | DOCX 20,000 段落 | 95,587 B | 2,631,653 B | 15.825 ms | 2.635 ms | 3.160 ms | 34.59 MiB/s | 6.01× |
+| `xlsx_200x6` | XLSX 200 × 6 单元格 | 8,015 B | 11,017 B | 0.603 ms | 0.132 ms | 0.137 ms | 57.71 MiB/s | 4.57× |
+| `xlsx_4000x8` | XLSX 4,000 × 8 单元格 | 183,400 B | 308,448 B | 15.212 ms | 2.890 ms | 3.236 ms | 60.52 MiB/s | 5.26× |
+| `xlsx_5k_rep_512B` | XLSX 5,000 次引用同一 512 B 共享串 | 254,260 B | 2,585,015 B | 4.240 ms | 0.457 ms | 0.527 ms | 530.29 MiB/s | 9.28× |
+| `xlsx_25000x4` | XLSX 25,000 × 4 单元格 | 603,687 B | 1,176,901 B | 46.726 ms | 9.799 ms | 10.083 ms | 58.75 MiB/s | 4.77× |
+| `pptx_60s` | PPTX 60 页幻灯片 | 21,503 B | 5,123 B | 0.507 ms | 0.239 ms | 0.343 ms | 85.87 MiB/s | 2.12× |
+| `pptx_300s` | PPTX 300 页幻灯片 | 106,209 B | 26,567 B | 2.465 ms | 1.144 ms | 1.331 ms | 88.51 MiB/s | 2.15× |
+| `media_40img` | DOCX 媒体扫描（40 × 16 KiB PNG） | 668,676 B | 40 items | 2.720 ms | 0.425 ms | 0.541 ms | 1,500.81 MiB/s | 6.40× |
+| `csv_10000r` | CSV 10,000 行 × 5 列 | 580,399 B | 680,443 B | 2.094 ms | 0.695 ms | 1.007 ms | 796.74 MiB/s | 3.01× |
+| `csv_1M_rows` | CSV 百万行输入，预算限制下的转换（`max_output_bytes = 16 MiB`、`max_cells = 2,000,000`，每行 5 列） | 64,037,065 B | 16,777,204 B（已截断） | 97.313 ms | 37.287 ms | 37.579 ms | 1,637.83 MiB/s* | 2.61× |
+| `sqlite_4800r` | SQLite 4,800 行（内部页 + 叶子 B-tree 页） | 499,712 B | 283,258 B | 1.782 ms | 0.421 ms | 0.483 ms | 1,133.03 MiB/s | 4.23× |
+| `zip_200f` | ZIP 200 个文本条目 | 22,312 B | 6,645 B | 0.075 ms | 0.021 ms | 0.022 ms | 996.65 MiB/s | 3.57× |
+| `tar_200f` | TAR 200 个文本条目 | 205,824 B | 6,645 B | 0.064 ms | 0.027 ms | 0.029 ms | 7,164.62 MiB/s | 2.37× |
+| `nested_archive_400f` | 嵌套 ZIP + TAR 成员清单（400 个条目；回调未向内层传递 `Options::member`） | 228,346 B | 13,438 B | 0.270 ms | 0.066 ms | 0.068 ms | 3,315.08 MiB/s | 4.09× |
+| `zstd_tar_200f_4f` | 4 帧拼接 `.tar.zst` 归档（200 个条目，解压后 205 KiB；`zstd` feature） | 1,640 B | 6,645 B | — | 0.061 ms | 0.105 ms | 25.62 MiB/s | — |
+| `syntax_rust_64k` | Rust 源码大纲分段（320 struct + 320 fn；`syntax` feature） | 44,182 B | 67,333 B | — | 2.009 ms | 2.360 ms | 20.97 MiB/s | — |
 
 \* `csv_1M_rows` 在完成全部百万行输出前即触达默认 `max_output_bytes`（`16 MiB`）预算上限；上表吞吐按完整输入文件大小除以 `p50` 耗时折算，不代表完整处理并输出全部百万行的实际吞吐。
 
-延迟越低越好，吞吐越高越好。在热点微基准归因（`perf_micro_attribution`，`0.1.1` 对比 `0.1.0`）中，`xlsx_4000x8` 分配次数由 `145,131` 次降至 `1,137` 次，中位耗时由 `18.856 ms` 降至 `15.212 ms`。
+延迟越低越好，吞吐越高越好。
 
 ---
 
@@ -179,7 +181,7 @@ fn run_with_hooks(bytes: &[u8], filename: &str) -> Result<(), Error> {
 
 项目内已建立多层次验证体系：
 
-- **单元测试与集成测试**：各容器与格式模块内单元测试（默认 feature 下共 171 项），以及覆盖公开接口、回调与预算控制的集成测试（[`tests/integration.rs`](../tests/integration.rs)）和文档测试。
+- **单元测试、安全守卫页与集成测试**：各容器、解析器与硬件内核模块内单元测试（默认 feature 下共 183 项，含对 `miniz_oxide`、`sha2` 与标量基线的差分一致性验证）、Linux MMU `PROT_NONE` 守卫页零越界读测试（[`src/hw/mod.rs`](../src/hw/mod.rs) 与 [`tests/safety.rs`](../tests/safety.rs)）、覆盖公开接口、回调与预算控制的集成测试（[`tests/integration.rs`](../tests/integration.rs)）及文档测试。
 - **真实文档语料清单**：[`tests/corpora.tsv`](../tests/corpora.tsv) 记录 **72** 份经 SHA-256 校验的公开真实文档（`20` 份 DOCX、`16` 份 XLSX、`16` 份 PPTX、`16` 份 CSV、`4` 份 EPUB）及其来源 URL、许可证、字节数与运行输出大小快照（其中的 `out_bytes` 与 `warnings` 属于输出记录，不作为人工标注结构准确率）。
 - **内部解析器变异 Fuzz**：[`src/fuzz_tests.rs`](../src/fuzz_tests.rs)（`#[ignore]`）绕过公开入口异常捕获，直接对 24 个内部解析目标执行长度、偏移、压缩与结构变异测试。
 - **微基准与端到端基准**：[`src/bench_internal.rs`](../src/bench_internal.rs)（`#[ignore]`）记录分配次数、累计与峰值堆字节及热点延迟；[`examples/bench.rs`](../examples/bench.rs) 测量完整文档吞吐。

@@ -234,7 +234,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "yolowdoc"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "memchr",
@@ -247,18 +247,18 @@ dependencies = [
 
 [[package]]
 name = "yolowsyntax"
-version = "0.1.2"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90dab5b4e5c058a9250b7802b488582e69ba43b59a308af8e267203b8a37b34b"
+checksum = "eb4d53cc86ede063285fcdb3d2649d9bb168ceea6668c5f1c7ef4fdd1233b53c"
 dependencies = [
  "yolowzstd",
 ]
 
 [[package]]
 name = "yolowzstd"
-version = "0.1.2"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6c60ace8c92fbd81d6c80aa35d87eef787ca69e82571e6dda38ec85e66bc5bc"
+checksum = "acff62e6cb57ac753b5e1314ac0f160c855d4cb711253f340329a79e611e2140"
 
 [[package]]
 name = "zmij"

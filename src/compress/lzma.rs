@@ -307,9 +307,27 @@ impl Decoder {
                 return Err(corrupt());
             }
             let n = len.min(target - out.len());
-            // 距离可能比长度短（重复模式），只能一个字节一个字节复制
-            for _ in 0..n {
-                out.push(out[out.len() - dist]);
+            let cur = out.len();
+            out.reserve(n);
+            // SAFETY: 已预留 `n` 字节，`1 <= dist <= pos <= cur`，源范围均已初始化。
+            unsafe {
+                let dst = out.as_mut_ptr().add(cur);
+                if dist == 1 {
+                    let b = *dst.sub(1);
+                    std::ptr::write_bytes(dst, b, n);
+                } else if dist >= n {
+                    std::ptr::copy_nonoverlapping(dst.sub(dist), dst, n);
+                } else {
+                    let mut src = dst.sub(dist);
+                    let mut d = dst;
+                    let end = dst.add(n);
+                    while d < end {
+                        *d = *src;
+                        src = src.add(1);
+                        d = d.add(1);
+                    }
+                }
+                out.set_len(cur + n);
             }
         }
         Ok(())

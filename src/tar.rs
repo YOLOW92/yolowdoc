@@ -45,7 +45,7 @@ pub(crate) fn entries(bytes: &[u8], max: usize) -> (Vec<Entry<'_>>, bool) {
     let mut long_name: Option<String> = None;
     let mut pax_path: Option<String> = None;
     while let Some(h) = bytes.get(pos..pos + BLOCK) {
-        if h.iter().all(|&b| b == 0) {
+        if crate::hw::scan::is_all_zero(h) {
             return (out, false);
         }
         let Some(size) = size(&h[124..136]) else {
@@ -103,8 +103,8 @@ fn header_path(h: &[u8]) -> String {
 }
 
 fn cstr(b: &[u8]) -> Cow<'_, str> {
-    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    String::from_utf8_lossy(&b[..end])
+    let end = memchr::memchr(0, b).unwrap_or(b.len());
+    crate::hw::utf8::from_utf8_lossy(&b[..end])
 }
 
 fn octal(field: &[u8]) -> Option<u64> {
@@ -160,25 +160,27 @@ pub(crate) fn gunzip(bytes: &[u8], max: usize) -> Result<(Vec<u8>, Option<String
     let mut name = None;
     if flags & 0x08 != 0 {
         let rest = bytes.get(pos..).ok_or_else(bad)?;
-        let end = rest.iter().position(|&b| b == 0).ok_or_else(bad)?;
-        name = Some(String::from_utf8_lossy(&rest[..end]).into_owned());
+        let end = memchr::memchr(0, rest).ok_or_else(bad)?;
+        name = Some(crate::hw::utf8::from_utf8_lossy(&rest[..end]).into_owned());
         pos += end + 1;
     }
     if flags & 0x10 != 0 {
         let rest = bytes.get(pos..).ok_or_else(bad)?;
-        pos += rest.iter().position(|&b| b == 0).ok_or_else(bad)? + 1;
+        pos += memchr::memchr(0, rest).ok_or_else(bad)? + 1;
     }
     if flags & 0x02 != 0 {
         pos += 2;
     }
     let body = bytes.get(pos..).ok_or_else(bad)?;
-    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(body, max).map_err(|e| {
-        if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) {
-            Error::TooLarge("decompressed size")
-        } else {
-            Error::Malformed("broken gzip data".into())
-        }
-    })?;
+    let out =
+        crate::hw::inflate::inflate_raw(body, max, body.len().saturating_mul(4)).map_err(|e| {
+            match e {
+                crate::hw::inflate::InflateError::TooLarge => Error::TooLarge("decompressed size"),
+                crate::hw::inflate::InflateError::Corrupt => {
+                    Error::Malformed("broken gzip data".into())
+                }
+            }
+        })?;
     Ok((out, name))
 }
 

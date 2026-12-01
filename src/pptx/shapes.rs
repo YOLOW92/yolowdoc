@@ -1,7 +1,8 @@
 //! 幻灯片上的形状（PresentationML 19.3、DrawingML 20.1）：文字框、图片、表格、图表、组合。
 
 use crate::Error;
-use crate::md::{escape, squeeze};
+use crate::hw::scan;
+use crate::md::{escape_into, squeeze, squeeze_into};
 use crate::xml::{Attrs, Reader, Tok, local_name};
 
 /// 段落：层级、显式的项目符号设置（`Some(true)` 有、`Some(false)` 关掉、`None` 继承）、文字。
@@ -12,8 +13,15 @@ pub(super) struct Para {
     pub numbered: bool,
     /// 带加粗、斜体记号的文字。
     pub text: String,
-    /// 同样的文字，不带强调记号（标题用）。
-    pub plain: String,
+    /// 仅在含强调记号时才构造不带记号的纯文本（供标题使用），无格式段落零额外分配。
+    pub plain: Option<String>,
+}
+
+impl Para {
+    #[inline]
+    pub(super) fn plain_str(&self) -> &str {
+        self.plain.as_deref().unwrap_or(&self.text)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -165,7 +173,15 @@ fn shape(r: &mut Reader<'_>, picture: bool) -> Result<Shape, Error> {
 pub(super) fn text_body(r: &mut Reader<'_>) -> Result<Vec<Para>, Error> {
     let mut paras = Vec::new();
     let mut depth = 1;
-    while let Some(t) = r.next()? {
+    loop {
+        if depth == 1
+            && let Some(text) =
+                r.try_fast_plain_para(b"<a:p", b"<a:r", b"<a:t", b"</a:t></a:r></a:p>")
+        {
+            paras.push(fast_plain_para(text));
+            continue;
+        }
+        let Some(t) = r.next()? else { break };
         match t {
             Tok::Start(name, _) => match local_name(name) {
                 "p" => paras.push(paragraph(r)?),
@@ -184,13 +200,38 @@ pub(super) fn text_body(r: &mut Reader<'_>) -> Result<Vec<Para>, Error> {
     Ok(paras)
 }
 
+#[inline]
+fn fast_plain_para(raw: &str) -> Para {
+    let text = if scan::is_clean_plain_prose(raw.as_bytes()) {
+        raw.to_owned()
+    } else if scan::find_md_escape(raw.as_bytes()).is_none() {
+        squeeze(raw)
+    } else {
+        let mut esc = String::with_capacity(raw.len() + 8);
+        escape_into(&mut esc, raw);
+        let mut out = String::with_capacity(esc.len());
+        squeeze_into(&mut out, &esc);
+        out
+    };
+    Para {
+        level: 0,
+        bullet: None,
+        numbered: false,
+        text,
+        plain: None,
+    }
+}
+
 fn paragraph(r: &mut Reader<'_>) -> Result<Para, Error> {
+    if let Some(text) = r.try_fast_plain_run(b"<a:r", b"<a:t", b"</a:t></a:r></a:p>") {
+        return Ok(fast_plain_para(text));
+    }
     let mut p = Para {
         level: 0,
         bullet: None,
         numbered: false,
         text: String::new(),
-        plain: String::new(),
+        plain: None,
     };
     let mut depth = 1;
     let (mut bold, mut italic) = (false, false);
@@ -220,8 +261,7 @@ fn paragraph(r: &mut Reader<'_>) -> Result<Para, Error> {
                     r.skip()?;
                 }
                 "t" => {
-                    let text = r.text_until_end()?;
-                    p.plain.push_str(&escape(&text));
+                    let text = r.text_until_end_cow()?;
                     let core = text.trim();
                     let marks = match (bold, italic) {
                         (true, true) => "***",
@@ -230,17 +270,28 @@ fn paragraph(r: &mut Reader<'_>) -> Result<Para, Error> {
                         _ => "",
                     };
                     if core.is_empty() || marks.is_empty() {
-                        p.text.push_str(&escape(&text));
+                        let start = p.text.len();
+                        escape_into(&mut p.text, &text);
+                        if let Some(plain) = &mut p.plain {
+                            plain.push_str(&p.text[start..]);
+                        }
                     } else {
+                        let plain = p.plain.get_or_insert_with(|| p.text.clone());
+                        escape_into(plain, &text);
                         let lead = &text[..text.len() - text.trim_start().len()];
                         let trail = &text[text.trim_end().len()..];
-                        p.text
-                            .push_str(&format!("{lead}{marks}{}{marks}{trail}", escape(core)));
+                        p.text.push_str(lead);
+                        p.text.push_str(marks);
+                        escape_into(&mut p.text, core);
+                        p.text.push_str(marks);
+                        p.text.push_str(trail);
                     }
                 }
                 "br" => {
                     p.text.push('\n');
-                    p.plain.push('\n');
+                    if let Some(plain) = &mut p.plain {
+                        plain.push('\n');
+                    }
                     depth += 1;
                 }
                 "r" | "fld" => {
@@ -261,8 +312,17 @@ fn paragraph(r: &mut Reader<'_>) -> Result<Para, Error> {
         }
     }
     // 相邻同格式的片段在源文件里经常被拆成几段（**a****b**），合并掉
-    p.text = squeeze(&p.text.replace("****", "").replace("**  **", " "));
-    p.plain = squeeze(&p.plain);
+    if p.text.contains("**") {
+        let merged = p.text.replace("****", "").replace("**  **", " ");
+        p.text = squeeze(&merged);
+    } else if !scan::is_clean_squeezed(p.text.as_bytes()) {
+        p.text = squeeze(&p.text);
+    }
+    if let Some(plain) = &mut p.plain
+        && !scan::is_clean_squeezed(plain.as_bytes())
+    {
+        *plain = squeeze(plain);
+    }
     Ok(p)
 }
 

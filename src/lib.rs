@@ -1,8 +1,8 @@
 //! 文档转 Markdown：Word、Excel、PowerPoint、EPUB、CSV、OpenDocument、RTF、FB2、邮件、压缩包和文本类格式。
 //!
-//! 照 ECMA-376（OOXML）、EPUB 3（OCF/OPF）、RFC 4180 自己实现，ZIP 目录和 XML 解析也是自己写的
-//! （见 [`zip`]、[`xml`]），只有 deflate 解压用 miniz_oxide。所有输入都按不可信处理：
-//! 解压量、单元格数、嵌套层数都有上限（[`Limits`]），XML 不展开任何声明的实体。
+//! 照 ECMA-376（OOXML）、EPUB 3（OCF/OPF）、RFC 4180、RFC 1951 自己实现，ZIP 目录、Inflate 解压、
+//! CRC-32、SHA-256 与 XML 解析均内置于本 crate 并提供运行时硬件 SIMD/加密指令分派（[`hw`]）。
+//! 所有输入都按不可信处理：解压量、单元格数、嵌套层数都有上限（[`Limits`]），XML 不展开任何声明的实体。
 //!
 //! EPUB 的正文是 XHTML，转换交给调用方（[`Options::html`]），这样和网页走同一个 HTML 提取器。
 //!
@@ -15,8 +15,7 @@
 //! assert_eq!(doc.markdown, "| name | qty |\n| --- | --- |\n| Tea | 3 |\n");
 //! ```
 
-// 产品代码仍然不允许 unsafe；单元测试里的分配计数器需要实现 `GlobalAlloc`。
-#![cfg_attr(not(test), forbid(unsafe_code))]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 use std::fmt;
 use std::time::Instant;
@@ -43,6 +42,7 @@ mod email;
 mod epub;
 mod fb2;
 mod format;
+pub(crate) mod hw;
 mod hwpx;
 mod ipynb;
 mod legacy;
@@ -268,30 +268,14 @@ pub fn convert(bytes: &[u8], format: Format, opts: &Options<'_>) -> Result<Conve
     })
 }
 
-/// 解码带 BOM 的 UTF-8 / UTF-16 文本；普通 UTF-8 零拷贝借用。
+/// 解码带 BOM 的 UTF-8 / UTF-16 文本；普通 UTF-8 零拷贝借用（SIMD 校验/解包）。
 pub(crate) fn decode_utf_bom(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     match bytes {
-        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest),
-        [0xFF, 0xFE, rest @ ..] | [0xFE, 0xFF, rest @ ..] => {
-            let le = bytes[0] == 0xFF;
-            let (chunks, rem) = rest.as_chunks::<2>();
-            let units = chunks.iter().map(|c| {
-                if le {
-                    u16::from_le_bytes(*c)
-                } else {
-                    u16::from_be_bytes(*c)
-                }
-            });
-            let mut s: String = char::decode_utf16(units)
-                .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
-                .collect();
-            if !rem.is_empty() {
-                s.push(char::REPLACEMENT_CHARACTER);
-            }
-            Cow::Owned(s)
-        }
-        _ => String::from_utf8_lossy(bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => hw::utf8::from_utf8_lossy(rest),
+        [0xFF, 0xFE, rest @ ..] => Cow::Owned(hw::utf8::decode_utf16(rest, true, true)),
+        [0xFE, 0xFF, rest @ ..] => Cow::Owned(hw::utf8::decode_utf16(rest, false, true)),
+        _ => hw::utf8::from_utf8_lossy(bytes),
     }
 }
 

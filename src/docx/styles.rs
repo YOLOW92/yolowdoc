@@ -12,6 +12,8 @@ struct Style {
     outline: Option<u8>,
     num: Option<(String, u8)>,
     default: bool,
+    resolved_heading: Option<u8>,
+    resolved_num: Option<(String, u8)>,
 }
 
 #[derive(Debug, Default)]
@@ -80,6 +82,16 @@ impl Styles {
                 Tok::Text(_) => {}
             }
         }
+        // 预解析每个样式的继承标题级别与编号，使正文逐段查询降为 O(1) 零分配查表
+        let ids: Vec<String> = styles.by_id.keys().cloned().collect();
+        for id in ids {
+            let h = styles.compute_heading_level(&id);
+            let n = styles.compute_numbering(&id);
+            if let Some(s) = styles.by_id.get_mut(&id) {
+                s.resolved_heading = h;
+                s.resolved_num = n;
+            }
+        }
         Ok(styles)
     }
 
@@ -97,11 +109,7 @@ impl Styles {
         })
     }
 
-    /// 样式的标题级别（1–9），不是标题时 `None`。依次看：
-    /// 1. 样式继承链上的大纲级别 `outlineLvl`（0–8；默认段落样式上的不算，有的模板给 Normal 设了 0）；
-    /// 2. 继承链上的内置样式名 `heading N`、`Title`（w:name 对内置样式总是英文）；
-    /// 3. 自定义样式名里有 Heading / Title（不含 Subtitle、TOC、Caption），名字里有数字就用它，否则算 2 级。
-    pub(crate) fn heading_level(&self, id: &str) -> Option<u8> {
+    fn compute_heading_level(&self, id: &str) -> Option<u8> {
         for s in self.chain(id).filter(|s| !s.default) {
             if let Some(o) = s.outline.filter(|o| *o < 9) {
                 return Some(o + 1);
@@ -131,9 +139,21 @@ impl Styles {
         None
     }
 
-    /// 样式继承链上定义的编号（numId, ilvl）。
-    pub(crate) fn numbering(&self, id: &str) -> Option<(String, u8)> {
+    fn compute_numbering(&self, id: &str) -> Option<(String, u8)> {
         self.chain(id).find_map(|s| s.num.clone())
+    }
+
+    /// 样式的标题级别（1–9），不是标题时 `None`（O(1) 零分配）。
+    #[inline]
+    pub(crate) fn heading_level(&self, id: &str) -> Option<u8> {
+        self.by_id.get(id)?.resolved_heading
+    }
+
+    /// 样式继承链上定义的编号（numId, ilvl）（O(1) 零分配）。
+    #[inline]
+    pub(crate) fn numbering(&self, id: &str) -> Option<(&str, u8)> {
+        let (id, lvl) = self.by_id.get(id)?.resolved_num.as_ref()?;
+        Some((id.as_str(), *lvl))
     }
 
     /// 文档没指定段落样式时用的默认段落样式。
@@ -312,7 +332,7 @@ mod tests {
         assert_eq!(s.heading_level("Sec"), Some(2));
         assert_eq!(s.heading_level("Sub"), None);
         assert_eq!(s.heading_level("Strong"), None);
-        assert_eq!(s.numbering("List"), Some(("3".into(), 0)));
+        assert_eq!(s.numbering("List"), Some(("3", 0)));
         assert_eq!(s.default_id(), Some("Normal"));
     }
 

@@ -3,10 +3,18 @@
 //! 只认中央目录：本地文件头里的大小可能是 0（流式写入时写在数据描述符里），中央目录的才可靠。
 //! 支持“不压缩”和 deflate 两种方法、ZIP64。条目按需解压，解压量受 [`Limits`] 约束：
 //! 单个条目、整个文件累计、压缩比三道限额，防 ZIP 炸弹。
+//!
+//! 硬件加速与零拷贝设计：
+//! - 合法 UTF-8 条目名直接从输入切片零拷贝借用（`Cow<'a, str>`）；
+//! - 开放寻址大小写不敏感 ASCII 哈希索引，彻底消除 `Zip::open` 中的小写化分配与 SipHash；
+//! - `read_cow` 对 Stored（method 0）条目零拷贝返回切片借用，Deflate（method 8）走内置
+//!   Variant-4 SIMD Inflate（[`crate::hw::inflate`]），校验使用 PCLMULQDQ / ARMv8 CRC-32。
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 
+use crate::hw;
 use crate::{Error, Limits};
 
 const EOCD_SIG: u32 = 0x0605_4b50;
@@ -16,9 +24,10 @@ const CENTRAL_SIG: u32 = 0x0201_4b50;
 const LOCAL_SIG: u32 = 0x0403_4b50;
 /// 解压后大于这么多字节的条目才检查压缩比：小文件压缩比高很正常（全是空格的 XML）。
 const RATIO_CHECK_BYTES: u64 = 4 << 20;
+const EMPTY_SLOT: u32 = u32::MAX;
 
-struct Entry {
-    name: String,
+struct Entry<'a> {
+    name: Cow<'a, str>,
     method: u16,
     flags: u16,
     crc: u32,
@@ -29,25 +38,42 @@ struct Entry {
 
 pub(crate) struct Zip<'a> {
     data: &'a [u8],
-    entries: Vec<Entry>,
-    /// 小写名字 → 下标：OPC 的部件名不分大小写（ECMA-376 第 2 部分 9.1.1.1）。
-    by_name: HashMap<String, usize>,
+    entries: Vec<Entry<'a>>,
+    /// 开放寻址 ASCII 大小写不敏感索引（槽位存 `entries` 下标，`u32::MAX` 表示空）。
+    slots: Vec<u32>,
+    /// 仅当归档含非 ASCII 路径时才构建的 Unicode 大小写映射。
+    unicode_map: Option<HashMap<String, usize>>,
     limits: Limits,
     /// 还能解压的字节数（整个文件累计）。
     budget: Cell<u64>,
 }
 
+#[inline(always)]
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
 }
+#[inline(always)]
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
+#[inline(always)]
 fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
 }
 fn bad(what: &str) -> Error {
     Error::Malformed(format!("ZIP: {what}"))
+}
+
+/// ASCII 大小写不敏感快速哈希（FxHash 混合）。
+#[inline]
+fn hash_ascii_ci(s: &str) -> usize {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = 0u64;
+    for &b in s.as_bytes() {
+        let lc = if b.is_ascii_uppercase() { b | 0x20 } else { b };
+        h = (h.rotate_left(5) ^ u64::from(lc)).wrapping_mul(K);
+    }
+    (h ^ (h >> 32)) as usize
 }
 
 impl<'a> Zip<'a> {
@@ -62,7 +88,7 @@ impl<'a> Zip<'a> {
             .filter(|&e| e <= data.len())
             .ok_or_else(|| bad("central directory outside the file"))?;
         let cd = &data[start..end];
-        let mut entries = Vec::with_capacity(count as usize);
+        let mut entries = Vec::with_capacity((count as usize).min(cd.len() / 46 + 1));
         let mut at = 0;
         while at + 46 <= cd.len() && u32_at(cd, at) == Some(CENTRAL_SIG) {
             if entries.len() >= limits.max_zip_entries {
@@ -86,7 +112,7 @@ impl<'a> Zip<'a> {
                 .unwrap_or_default();
             zip64_extra(extra, &mut size, &mut compressed, &mut offset);
             entries.push(Entry {
-                name: String::from_utf8_lossy(name).into_owned(),
+                name: hw::utf8::from_utf8_lossy(name),
                 method,
                 flags,
                 crc,
@@ -96,45 +122,91 @@ impl<'a> Zip<'a> {
             });
             at = name_at + name_len + extra_len + comment_len;
         }
-        let mut by_name = HashMap::with_capacity(entries.len());
+
+        // 开放寻址索引（负载因子 <= 0.5）
+        let cap = (entries.len().saturating_mul(2))
+            .next_power_of_two()
+            .max(16);
+        let mask = cap - 1;
+        let mut slots = vec![EMPTY_SLOT; cap];
+        let mut unicode_map: Option<HashMap<String, usize>> = None;
+
         for (i, e) in entries.iter().enumerate() {
-            by_name
-                .entry(e.name.trim_start_matches('/').to_lowercase())
-                .or_insert(i);
+            let trimmed = e.name.trim_start_matches('/');
+            if trimmed.is_ascii() {
+                let mut pos = hash_ascii_ci(trimmed) & mask;
+                loop {
+                    let s = slots[pos];
+                    if s == EMPTY_SLOT {
+                        slots[pos] = i as u32;
+                        break;
+                    }
+                    let existing = entries[s as usize].name.trim_start_matches('/');
+                    if existing.eq_ignore_ascii_case(trimmed) {
+                        break; // 同名重复：保留先出现的条目
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            } else {
+                unicode_map
+                    .get_or_insert_with(HashMap::new)
+                    .entry(trimmed.to_lowercase())
+                    .or_insert(i);
+            }
         }
+
         Ok(Zip {
             data,
             entries,
-            by_name,
+            slots,
+            unicode_map,
             limits: limits.clone(),
             budget: Cell::new(limits.max_total_bytes),
         })
     }
 
+    #[inline]
     fn lookup_index(&self, name: &str) -> Option<usize> {
         let trimmed = name.trim_start_matches('/');
-        if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-            if let Some(&i) = self.by_name.get(trimmed) {
-                return Some(i);
+        if trimmed.is_ascii() {
+            let mask = self.slots.len() - 1;
+            let mut pos = hash_ascii_ci(trimmed) & mask;
+            loop {
+                let s = self.slots[pos];
+                if s == EMPTY_SLOT {
+                    break;
+                }
+                let idx = s as usize;
+                if self.entries[idx]
+                    .name
+                    .trim_start_matches('/')
+                    .eq_ignore_ascii_case(trimmed)
+                {
+                    return Some(idx);
+                }
+                pos = (pos + 1) & mask;
             }
-            if trimmed.is_ascii() {
-                return None;
+            if let Some(umap) = &self.unicode_map {
+                return umap.get(&trimmed.to_ascii_lowercase()).copied();
             }
+            return None;
         }
-        self.by_name.get(&trimmed.to_lowercase()).copied()
+        let umap = self.unicode_map.as_ref()?;
+        umap.get(&trimmed.to_lowercase()).copied()
     }
 
     /// 所有条目的名字和解压后的大小（目录里写的），按目录顺序。
     pub(crate) fn names(&self) -> impl Iterator<Item = (&str, u64)> {
-        self.entries.iter().map(|e| (e.name.as_str(), e.size))
+        self.entries.iter().map(|e| (e.name.as_ref(), e.size))
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.lookup_index(name).is_some()
     }
 
-    /// 解压一个条目；没有这个条目时返回 `None`。名字不分大小写，开头的 `/` 可有可无。
-    pub(crate) fn read(&self, name: &str) -> Result<Option<Vec<u8>>, Error> {
+    /// 解压或零拷贝借用一个条目：Stored（method 0）条目校验 CRC-32 后直接返回借用，
+    /// Deflate（method 8）走内置硬件加速 Inflate。
+    pub(crate) fn read_cow(&self, name: &str) -> Result<Option<Cow<'a, [u8]>>, Error> {
         let Some(i) = self.lookup_index(name) else {
             return Ok(None);
         };
@@ -168,21 +240,22 @@ impl<'a> Zip<'a> {
             .ok()
             .and_then(|n| self.data.get(start..start.checked_add(n)?))
             .ok_or_else(|| bad("entry data outside the file"))?;
-        // 声明的大小不可信，解压上限按声明大小，多出来就是坏文件（或炸弹）
         let want = usize::try_from(e.size).map_err(|_| bad("entry size"))?;
-        let out = match e.method {
+        let out: Cow<'a, [u8]> = match e.method {
             0 => {
-                // 压缩目录里的两个长度都来自不可信输入：先证明它们和实际切片一致，再复制。
                 if e.compressed != e.size || raw.len() != want {
                     return Err(bad(&format!(
                         "{}: stored size does not match the directory",
                         e.name
                     )));
                 }
-                raw.to_vec()
+                Cow::Borrowed(raw)
             }
-            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(raw, want.max(1))
-                .map_err(|err| bad(&format!("could not inflate {}: {:?}", e.name, err.status)))?,
+            8 => {
+                let buf = hw::inflate::inflate_raw(raw, want, want)
+                    .map_err(|err| bad(&format!("could not inflate {}: {:?}", e.name, err)))?;
+                Cow::Owned(buf)
+            }
             m => return Err(Error::Unsupported(format!("ZIP compression method {m}"))),
         };
         if out.len() != want {
@@ -191,16 +264,32 @@ impl<'a> Zip<'a> {
                 e.name
             )));
         }
-        if crc32(&out) != e.crc {
+        if hw::crc32::crc32(&out) != e.crc {
             return Err(bad(&format!("{}: CRC-32 mismatch", e.name)));
         }
         self.budget.set(self.budget.get() - e.size);
         Ok(Some(out))
     }
 
+    /// 解压一个条目；没有这个条目时返回 `None`。名字不分大小写，开头的 `/` 可有可无。
+    pub(crate) fn read(&self, name: &str) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.read_cow(name)?.map(Cow::into_owned))
+    }
+
+    /// 读一个文本部件（Stored UTF-8 零拷贝借用）；没有时是 `None`。
+    pub(crate) fn read_text_cow(&self, name: &str) -> Result<Option<Cow<'a, str>>, Error> {
+        let Some(raw) = self.read_cow(name)? else {
+            return Ok(None);
+        };
+        Ok(Some(match raw {
+            Cow::Borrowed(b) => crate::xml::decode_borrowed(b),
+            Cow::Owned(v) => Cow::Owned(crate::xml::decode(v)),
+        }))
+    }
+
     /// 读一个文本部件；没有时是 `None`。UTF-16（带 BOM）转成 UTF-8，其余按 UTF-8，坏字节替换。
     pub(crate) fn read_text(&self, name: &str) -> Result<Option<String>, Error> {
-        Ok(self.read(name)?.map(crate::xml::decode))
+        Ok(self.read_text_cow(name)?.map(Cow::into_owned))
     }
 }
 
@@ -261,57 +350,6 @@ fn zip64_extra(mut extra: &[u8], size: &mut u64, compressed: &mut u64, offset: &
     }
 }
 
-const CRC_TABLES: [[u32; 256]; 8] = {
-    let mut t = [[0u32; 256]; 8];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            c = if c & 1 != 0 {
-                (c >> 1) ^ 0xEDB8_8320
-            } else {
-                c >> 1
-            };
-            j += 1;
-        }
-        t[0][i] = c;
-        i += 1;
-    }
-    let mut k = 1;
-    while k < 8 {
-        let mut i = 0;
-        while i < 256 {
-            let prev = t[k - 1][i];
-            t[k][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
-            i += 1;
-        }
-        k += 1;
-    }
-    t
-};
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut c = !0u32;
-    let (chunks, rest) = data.as_chunks::<8>();
-    for chunk in chunks {
-        c ^= u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        c = CRC_TABLES[7][(c & 0xFF) as usize]
-            ^ CRC_TABLES[6][((c >> 8) & 0xFF) as usize]
-            ^ CRC_TABLES[5][((c >> 16) & 0xFF) as usize]
-            ^ CRC_TABLES[4][((c >> 24) & 0xFF) as usize]
-            ^ CRC_TABLES[3][(hi & 0xFF) as usize]
-            ^ CRC_TABLES[2][((hi >> 8) & 0xFF) as usize]
-            ^ CRC_TABLES[1][((hi >> 16) & 0xFF) as usize]
-            ^ CRC_TABLES[0][((hi >> 24) & 0xFF) as usize];
-    }
-    for &b in rest {
-        c = CRC_TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
-    }
-    !c
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -321,7 +359,7 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         let mut cd = Vec::new();
         for (name, data, deflate) in entries {
-            let crc = crc32(data);
+            let crc = hw::crc32::crc32(data);
             let body = if *deflate {
                 miniz_oxide::deflate::compress_to_vec(data, 6)
             } else {
@@ -385,7 +423,6 @@ pub(crate) mod tests {
     fn zip_bombs_hit_the_limits() {
         let big = vec![0u8; 8 << 20];
         let z = build(&[("bomb.xml", &big, true)]);
-        // 压缩比约 1000:1，超过默认上限
         let err = Zip::open(&z, &Limits::default()).unwrap().read("bomb.xml");
         assert_eq!(err.unwrap_err(), Error::TooLarge("ZIP compression ratio"));
         let small = Limits {
@@ -394,7 +431,6 @@ pub(crate) mod tests {
         };
         let err = Zip::open(&z, &small).unwrap().read("bomb.xml");
         assert_eq!(err.unwrap_err(), Error::TooLarge("ZIP entry size"));
-        // 累计限额：两个各 600 KB 的条目，总额 1 MB
         let part = vec![b'a'; 600 << 10];
         let z = build(&[("1", &part, false), ("2", &part, false)]);
         let tight = Limits {
@@ -411,7 +447,6 @@ pub(crate) mod tests {
 
     #[test]
     fn stored_entry_sizes_are_verified_before_copying() {
-        // 中央目录把解压大小写成 1，压缩大小是 8 MiB：不能先复制 8 MiB 再发现不符
         let data = vec![b'x'; 8 << 20];
         let mut z = build(&[("a", &data, false)]);
         let cd = z
@@ -449,7 +484,6 @@ pub(crate) mod tests {
     #[test]
     fn lying_sizes_and_garbage_are_errors_not_panics() {
         let mut z = build(&[("a", b"hello world", true)]);
-        // 把中央目录里声明的解压大小改小：解压到上限就停，报大小不符
         let cd = z
             .windows(4)
             .rposition(|w| w == CENTRAL_SIG.to_le_bytes())
@@ -472,7 +506,7 @@ pub(crate) mod tests {
 
     #[test]
     fn crc32_leading_slash_unicode_and_duplicates() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(hw::crc32::crc32(b"123456789"), 0xCBF4_3926);
         let z = build(&[
             ("/sub/Lead.txt", b"first", false),
             ("sub/lead.txt", b"second", false),

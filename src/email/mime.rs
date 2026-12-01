@@ -150,21 +150,79 @@ fn transfer_decode(body: &[u8], encoding: &str) -> Vec<u8> {
     }
 }
 
-/// 宽松的 Base64：跳过换行和杂字符，到 `=` 或输入结束为止。
+/// 宽松的 Base64：256 B 查找表 + 4 字符快速分组解包，跳过换行和杂字符，到 `=` 或输入结束为止。
 pub(super) fn base64(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    const INVALID: u8 = 0xFF;
+    const PAD: u8 = 0xFE;
+    const LUT: [u8; 256] = {
+        let mut t = [INVALID; 256];
+        let mut i = 0;
+        while i < 26 {
+            t[(b'A' as usize) + i] = i as u8;
+            t[(b'a' as usize) + i] = (i + 26) as u8;
+            i += 1;
+        }
+        let mut d = 0;
+        while d < 10 {
+            t[(b'0' as usize) + d] = (d + 52) as u8;
+            d += 1;
+        }
+        t[b'+' as usize] = 62;
+        t[b'-' as usize] = 62;
+        t[b'/' as usize] = 63;
+        t[b'_' as usize] = 63;
+        t[b'=' as usize] = PAD;
+        t
+    };
+    let mut out = Vec::with_capacity(input.len() / 4 * 3 + 3);
+    let mut i = 0usize;
+    let len = input.len();
+    // 快路径：连续 4 字符全为有效 Base64 时一次输出 3 字节（零分支移位）
+    while i + 4 <= len {
+        let a = LUT[input[i] as usize];
+        let b = LUT[input[i + 1] as usize];
+        let c = LUT[input[i + 2] as usize];
+        let d = LUT[input[i + 3] as usize];
+        if ((a | b | c | d) & 0xC0) == 0 {
+            let v =
+                (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
+            out.push((v >> 16) as u8);
+            out.push((v >> 8) as u8);
+            out.push(v as u8);
+            i += 4;
+            continue;
+        }
+        break;
+    }
+    // 含空白/换行或尾部：按位缓冲继续（并在跨过换行后尽量重新走 4 字节批解码）
     let (mut buf, mut bits) = (0u32, 0u32);
-    for &b in input {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            _ => continue,
-        };
-        buf = buf << 6 | u32::from(v);
+    while i < len {
+        if bits == 0 && i + 4 <= len {
+            let a = LUT[input[i] as usize];
+            let b = LUT[input[i + 1] as usize];
+            let c = LUT[input[i + 2] as usize];
+            let d = LUT[input[i + 3] as usize];
+            if ((a | b | c | d) & 0xC0) == 0 {
+                let v = (u32::from(a) << 18)
+                    | (u32::from(b) << 12)
+                    | (u32::from(c) << 6)
+                    | u32::from(d);
+                out.push((v >> 16) as u8);
+                out.push((v >> 8) as u8);
+                out.push(v as u8);
+                i += 4;
+                continue;
+            }
+        }
+        let v = LUT[input[i] as usize];
+        i += 1;
+        if v == PAD {
+            break;
+        }
+        if v == INVALID {
+            continue;
+        }
+        buf = (buf << 6) | u32::from(v);
         bits += 6;
         if bits >= 8 {
             bits -= 8;

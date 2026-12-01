@@ -18,13 +18,15 @@ use crate::zip::Zip;
 use crate::{Converted, Error, Options, check_deadline};
 use shapes::{Content, Para, Shape};
 
-/// 版式或母版上的占位符位置：(类型, idx) → 坐标。
-type Positions = Vec<((String, Option<String>), (i64, i64))>;
+/// 版式或母版上的单个占位符位置：(类型, idx) → 坐标。
+type PositionEntry = ((String, Option<String>), (i64, i64));
+/// 版式或母版上的占位符位置列表。
+type Positions = Vec<PositionEntry>;
 
 pub(crate) fn convert(zip: &Zip<'_>, opts: &Options<'_>) -> Result<Converted, Error> {
     let main = opc::main_part(zip, "ppt/presentation.xml")?;
     let xml = zip
-        .read_text(&main)?
+        .read_text_cow(&main)?
         .ok_or_else(|| Error::Malformed("no ppt/presentation.xml".into()))?;
     let rels = Rels::of(zip, &main)?;
     let mut ids = Vec::new();
@@ -42,29 +44,42 @@ pub(crate) fn convert(zip: &Zip<'_>, opts: &Options<'_>) -> Result<Converted, Er
         }
     }
     let mut layouts: HashMap<String, (Positions, Vec<bool>)> = HashMap::new();
+    const EMPTY_BULLETS: [bool; 9] = [true; 9];
     let mut blocks = Vec::new();
+    let mut shapes_buf = Vec::new();
     let mut n = 0;
     for rid in &ids {
         let Some(part) = rels.get(rid).map(|r| r.target.clone()) else {
             continue;
         };
-        let Some(sx) = zip.read_text(&part)? else {
+        let Some(sx) = zip.read_text_cow(&part)? else {
             continue;
         };
         check_deadline(opts)?;
         n += 1;
         let srels = Rels::of(zip, &part)?;
-        let layout = srels
-            .first("slideLayout")
-            .map(|r| r.target.clone())
-            .unwrap_or_default();
-        if !layouts.contains_key(&layout) {
-            let info = layout_info(zip, &layout)?;
-            layouts.insert(layout.clone(), info);
-        }
-        let (positions, body_bullets) = &layouts[&layout];
+        let (positions, body_bullets): (&[PositionEntry], &[bool]) =
+            match srels.first("slideLayout").map(|r| r.target.as_str()) {
+                Some(layout) if !layout.is_empty() => {
+                    if !layouts.contains_key(layout) {
+                        let info = layout_info(zip, layout)?;
+                        layouts.insert(layout.to_string(), info);
+                    }
+                    let (pos, bul) = &layouts[layout];
+                    (pos.as_slice(), bul.as_slice())
+                }
+                _ => (&[], &EMPTY_BULLETS),
+            };
         blocks.push(Block::Raw(format!("<!-- Slide {n} -->")));
-        slide(zip, &sx, &srels, positions, body_bullets, &mut blocks)?;
+        slide(
+            zip,
+            &sx,
+            &srels,
+            positions,
+            body_bullets,
+            &mut shapes_buf,
+            &mut blocks,
+        )?;
         if let Some(notes) = srels.first("notesSlide") {
             notes_blocks(zip, &notes.target, &mut blocks)?;
         }
@@ -82,34 +97,37 @@ fn slide(
     zip: &Zip<'_>,
     xml: &str,
     rels: &Rels,
-    positions: &Positions,
+    positions: &[PositionEntry],
     body_bullets: &[bool],
+    list: &mut Vec<Shape>,
     blocks: &mut Vec<Block>,
 ) -> Result<(), Error> {
-    let mut list = Vec::new();
+    list.clear();
     let mut r = Reader::new(xml);
     while let Some(t) = r.next()? {
         if let Tok::Start(name, _) = t
             && local_name(name) == "spTree"
         {
-            shapes::tree(&mut r, &mut list)?;
+            shapes::tree(&mut r, list)?;
             break;
         }
     }
     // 没写坐标的占位符用版式/母版上同类型（或同 idx）占位符的坐标
-    for s in &mut list {
-        if s.pos.is_none()
-            && let Some((kind, idx)) = &s.ph
-        {
-            s.pos = positions
-                .iter()
-                .find(|((_, i), _)| idx.is_some() && i == idx)
-                .or_else(|| {
-                    positions
-                        .iter()
-                        .find(|((k, _), _)| k == kind || (is_title(k) && is_title(kind)))
-                })
-                .map(|(_, p)| *p);
+    if !positions.is_empty() {
+        for s in list.iter_mut() {
+            if s.pos.is_none()
+                && let Some((kind, idx)) = &s.ph
+            {
+                s.pos = positions
+                    .iter()
+                    .find(|((_, i), _)| idx.is_some() && i == idx)
+                    .or_else(|| {
+                        positions
+                            .iter()
+                            .find(|((k, _), _)| k == kind || (is_title(k) && is_title(kind)))
+                    })
+                    .map(|(_, p)| *p);
+            }
         }
     }
     let title = |s: &Shape| s.ph.as_ref().is_some_and(|(k, _)| is_title(k));
@@ -127,10 +145,15 @@ fn slide(
             Content::Text(paras) if title(s) && !has_title => {
                 let text: Vec<&str> = paras
                     .iter()
-                    .map(|p| p.plain.as_str())
+                    .map(Para::plain_str)
                     .filter(|t| !t.is_empty())
                     .collect();
-                let text = crate::md::squeeze(&text.join(" ").replace('\n', " "));
+                let joined = text.join(" ");
+                let text = if joined.as_bytes().contains(&b'\n') {
+                    crate::md::squeeze(&joined.replace('\n', " "))
+                } else {
+                    crate::md::squeeze(&joined)
+                };
                 if !text.is_empty() {
                     blocks.push(Block::Heading(2, text));
                     has_title = true;
@@ -157,13 +180,13 @@ fn slide(
             Content::Table(_) => {}
             Content::Diagram(id) => {
                 let Some(part) = rels.get(id) else { continue };
-                if let Some(dx) = zip.read_text(&part.target)? {
+                if let Some(dx) = zip.read_text_cow(&part.target)? {
                     diagram::read(&dx, blocks)?;
                 }
             }
             Content::Chart(id) => {
                 let Some(part) = rels.get(id) else { continue };
-                let Some(cx) = zip.read_text(&part.target)? else {
+                let Some(cx) = zip.read_text_cow(&part.target)? else {
                     continue;
                 };
                 let (title, rows) = chart::read(&cx)?;
@@ -197,7 +220,11 @@ fn text_blocks(paras: &[Para], body: bool, body_bullets: &[bool], blocks: &mut V
                 .get(usize::from(level))
                 .copied()
                 .unwrap_or(true);
-        let text = p.text.replace('\n', "\\\n");
+        let text = if p.text.as_bytes().contains(&b'\n') {
+            p.text.replace('\n', "\\\n")
+        } else {
+            p.text.clone()
+        };
         if p.bullet.unwrap_or(inherited) {
             counters[usize::from(level)] += 1;
             for c in &mut counters[usize::from(level) + 1..] {
@@ -230,7 +257,7 @@ fn layout_info(zip: &Zip<'_>, layout: &str) -> Result<(Positions, Vec<bool>), Er
         .into_iter()
         .flatten()
     {
-        let Some(xml) = zip.read_text(&part)? else {
+        let Some(xml) = zip.read_text_cow(&part)? else {
             continue;
         };
         let mut list = Vec::new();
@@ -288,7 +315,7 @@ fn body_style_bullets(xml: &str) -> Result<Vec<bool>, Error> {
 
 /// 演讲者备注：备注页上正文占位符的文字。
 fn notes_blocks(zip: &Zip<'_>, part: &str, blocks: &mut Vec<Block>) -> Result<(), Error> {
-    let Some(xml) = zip.read_text(part)? else {
+    let Some(xml) = zip.read_text_cow(part)? else {
         return Ok(());
     };
     let mut list = Vec::new();

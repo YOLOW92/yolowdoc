@@ -24,6 +24,8 @@ pub(crate) struct Ctx<'a> {
     numbering: Numbering,
     rels: Rels,
     default_style: Option<String>,
+    /// 默认段落样式既非标题也非编号列表时为 `true`，可启用纯文本段落单遍直出快路径。
+    default_is_plain: bool,
     opts: &'a Options<'a>,
     /// 引用过的脚注/尾注：(是否尾注, id) → 标签，按第一次引用的顺序。
     notes: Vec<((bool, String), String)>,
@@ -55,13 +57,13 @@ impl Ctx<'_> {
 pub(crate) fn convert(zip: &Zip<'_>, opts: &Options<'_>) -> Result<Converted, Error> {
     let main = opc::main_part(zip, "word/document.xml")?;
     let xml = zip
-        .read_text(&main)?
+        .read_text_cow(&main)?
         .ok_or_else(|| Error::Malformed("no word/document.xml".into()))?;
     let rels = Rels::of(zip, &main)?;
     let part = |kind: &str| rels.first(kind).map(|r| r.target.clone());
     let styles = match part("styles") {
         Some(p) => zip
-            .read_text(&p)?
+            .read_text_cow(&p)?
             .map(|x| Styles::parse(&x))
             .transpose()?
             .unwrap_or_default(),
@@ -69,13 +71,16 @@ pub(crate) fn convert(zip: &Zip<'_>, opts: &Options<'_>) -> Result<Converted, Er
     };
     let numbering = match part("numbering") {
         Some(p) => zip
-            .read_text(&p)?
+            .read_text_cow(&p)?
             .map(|x| Numbering::parse(&x))
             .transpose()?
             .unwrap_or_default(),
         None => Numbering::default(),
     };
     let default_style = styles.default_id().map(str::to_string);
+    let default_is_plain = default_style
+        .as_deref()
+        .is_none_or(|s| styles.heading_level(s).is_none() && styles.numbering(s).is_none());
     let footnotes = part("footnotes");
     let endnotes = part("endnotes");
     let mut ctx = Ctx {
@@ -83,6 +88,7 @@ pub(crate) fn convert(zip: &Zip<'_>, opts: &Options<'_>) -> Result<Converted, Er
         numbering,
         rels,
         default_style,
+        default_is_plain,
         opts,
         notes: Vec::new(),
     };

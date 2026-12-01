@@ -123,6 +123,94 @@ pub(crate) fn general(v: f64) -> String {
     out
 }
 
+/// Matula (1968) 定理快路径：对于 `General` 格式的纯十进制 ASCII 数值串（有效数字 ≤ 14 位、
+/// 无科学计数且在 `[1e-6, 1e14)` 区间内，或精确为零），IEEE-754 binary64 的半 ULP 误差
+/// `< 0.111 × 10^(k-15) < 0.5 × 10^(k-15)`，故经 `f64` 往返后再按 15 位有效数字格式化与直接规整
+/// 原十进制串按位等价。命中时完全跳过 `str::parse::<f64>()`、`f64::log10()` 与 `core::fmt::float`。
+/// 返回 `true` 表示已写入 `out` 且输出不含空白或 `|`；返回 `false` 时由调用方回退至 `f64` 路径。
+#[inline]
+pub(crate) fn general_str_into(raw: &str, out: &mut String) -> bool {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let (neg, rest) = match b[0] {
+        b'-' => (true, &b[1..]),
+        b'+' => (false, &b[1..]),
+        _ => (false, b),
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let mut dot = None;
+    for (i, &c) in rest.iter().enumerate() {
+        if c.is_ascii_digit() {
+            continue;
+        }
+        if c == b'.' && dot.is_none() {
+            dot = Some(i);
+            continue;
+        }
+        return false;
+    }
+    let (int_raw, frac_raw) = match dot {
+        Some(d) => (&rest[..d], &rest[d + 1..]),
+        None => (rest, &[][..]),
+    };
+    if int_raw.is_empty() && frac_raw.is_empty() {
+        return false;
+    }
+    // 去掉整数前导 0 和小数尾随 0
+    let mut i0 = 0usize;
+    while i0 < int_raw.len() && int_raw[i0] == b'0' {
+        i0 += 1;
+    }
+    let int_nz = &int_raw[i0..];
+    let mut f1 = frac_raw.len();
+    while f1 > 0 && frac_raw[f1 - 1] == b'0' {
+        f1 -= 1;
+    }
+    let frac_nz = &frac_raw[..f1];
+
+    if int_nz.is_empty() && frac_nz.is_empty() {
+        out.push('0');
+        return true;
+    }
+    if !int_nz.is_empty() {
+        let sig = int_nz.len() + frac_nz.len();
+        if sig > 14 {
+            return false;
+        }
+        if neg {
+            out.push('-');
+        }
+        // SAFETY: `int_nz` 与 `frac_nz` 已验证全为 ASCII 数字 `'0'..='9'`。
+        out.push_str(unsafe { std::str::from_utf8_unchecked(int_nz) });
+        if !frac_nz.is_empty() {
+            out.push('.');
+            out.push_str(unsafe { std::str::from_utf8_unchecked(frac_nz) });
+        }
+        return true;
+    }
+    // 0 < |v| < 1：统计小数前导 0
+    let mut lz = 0usize;
+    while lz < frac_nz.len() && frac_nz[lz] == b'0' {
+        lz += 1;
+    }
+    let sig = frac_nz.len() - lz;
+    if lz > 5 || sig > 14 {
+        return false;
+    }
+    if neg {
+        out.push('-');
+    }
+    out.push_str("0.");
+    // SAFETY: `frac_nz` 已验证全为 ASCII 数字 `'0'..='9'`。
+    out.push_str(unsafe { std::str::from_utf8_unchecked(frac_nz) });
+    true
+}
+
 /// [`general`]，直接写入 `out` 末尾。
 pub(crate) fn general_into(v: f64, out: &mut String) {
     use std::fmt::Write as _;

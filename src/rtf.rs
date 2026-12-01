@@ -133,18 +133,24 @@ impl Parser<'_> {
                 b'\r' | b'\n' => self.pos += 1,
                 _ => {
                     let start = self.pos;
-                    while let Some(&c) = self.bytes.get(self.pos) {
-                        if matches!(c, b'{' | b'}' | b'\\' | b'\r' | b'\n') {
-                            break;
-                        }
-                        self.pos += 1;
-                    }
+                    let end = match crate::hw::scan::find_rtf_delim(&self.bytes[start..]) {
+                        Some(k) => start + k,
+                        None => self.bytes.len(),
+                    };
+                    self.pos = end;
                     if !cur.skip {
                         self.flush_pending();
-                        // 正文里的高位字节按当前代码页解码
-                        let chunk = self.bytes[start..self.pos].to_vec();
-                        self.pending.extend_from_slice(&chunk);
-                        self.flush_pending();
+                        let chunk = &self.bytes[start..end];
+                        if crate::hw::utf8::is_ascii_fast(chunk) {
+                            // SAFETY: `is_ascii_fast` 已证明全为 ASCII（合法 UTF-8）。
+                            let s = unsafe { std::str::from_utf8_unchecked(chunk) };
+                            budget::spend(s.len());
+                            self.para.push_str(s);
+                        } else {
+                            let text = decode_codepage(chunk, self.codepage);
+                            budget::spend(text.len());
+                            self.para.push_str(&text);
+                        }
                     }
                 }
             }

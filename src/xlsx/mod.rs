@@ -11,53 +11,111 @@ mod sheet;
 
 use std::collections::HashMap;
 
-use crate::md::{Block, escape, render};
+use crate::md::{Block, cell_into, escape, render};
 use crate::opc::{self, Rels};
 use crate::xml::{Reader, Tok, local_name};
 use crate::zip::Zip;
 use crate::{Converted, Error, Options, check_deadline};
 
+/// 预归一化共享字符串连续存储：每个 `<si>` 在加载工作簿时只做一次 `cell_into` 与空判，
+/// 表格中数千次重复引用直接按偏移零扫描直拷。
+pub(crate) struct SharedStrings {
+    /// 已按 `md::cell_into` 归一化后的连续文本缓冲。
+    text: String,
+    /// `(start, end, raw_len, non_empty)`。
+    entries: Vec<(u32, u32, u32, bool)>,
+}
+
+impl SharedStrings {
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> Option<(&str, usize, bool)> {
+        let &(a, b, raw_len, non_empty) = self.entries.get(idx)?;
+        Some((
+            &self.text[a as usize..b as usize],
+            raw_len as usize,
+            non_empty,
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn cell_str(&self, idx: u32) -> &str {
+        match self.entries.get(idx as usize) {
+            Some(&(a, b, _, _)) => &self.text[a as usize..b as usize],
+            None => "",
+        }
+    }
+}
+
+enum StyleFmt {
+    General,
+    Compiled(numfmt::Compiled),
+}
+
 pub(crate) struct Book {
-    shared: Vec<String>,
-    /// cellXfs 下标 → 格式代码。
-    formats: Vec<String>,
-    /// styles.xml 里的自定义格式：格式 id → 格式代码。
+    shared: SharedStrings,
+    /// cellXfs 下标 → O(1) 预编译格式（零 `RefCell`/`HashMap` 查找）。
+    styles: Vec<StyleFmt>,
+    /// styles.xml 里的自定义格式：格式 id → 格式代码（供透视表覆盖格式查表）。
     custom: HashMap<u32, String>,
     date1904: bool,
-    /// 编译好的格式代码，按代码缓存：一张表只有几种格式，几十万个单元格不必每格重新解析。
-    compiled: std::cell::RefCell<HashMap<String, std::rc::Rc<numfmt::Compiled>>>,
+    /// 透视表覆盖格式缓存（仅透视表区域使用）。
+    pivot_compiled: std::cell::RefCell<HashMap<u32, std::rc::Rc<numfmt::Compiled>>>,
 }
 
 impl Book {
-    /// 一个数值单元格的显示值，追加到 `out` 末尾。单元格自己是“常规”格式、又落在透视表数据区里时，
-    /// 用透视表值字段的格式 `pivot`（格式 id）。
-    fn number_into(&self, raw: &str, style: usize, pivot: Option<u32>, out: &mut String) {
-        let Ok(v) = raw.trim().parse::<f64>() else {
-            out.push_str(raw);
-            return;
-        };
-        let own = self.formats.get(style).map_or("General", String::as_str);
-        let pivot_code;
-        let code = match pivot {
-            Some(id) if own.eq_ignore_ascii_case("general") => {
-                pivot_code = code_of(&self.custom, id);
-                pivot_code.as_str()
+    /// 一个数值单元格的显示值，追加到 `out` 末尾。
+    /// 返回 `true` 表示追加的字符串保证不含空白、换行、`|` 或非 ASCII 字符，可直接走 `push_raw_cell`。
+    #[inline]
+    fn number_into(&self, raw: &str, style: usize, pivot: Option<u32>, out: &mut String) -> bool {
+        let own = self.styles.get(style).unwrap_or(&StyleFmt::General);
+        match (own, pivot) {
+            (StyleFmt::General, None) => {
+                // Matula (1968) 定理零解析直通路径
+                if numfmt::general_str_into(raw, out) {
+                    return true;
+                }
+                let Ok(v) = raw.trim().parse::<f64>() else {
+                    out.push_str(raw);
+                    return false;
+                };
+                numfmt::general_into(v, out);
+                true
             }
-            _ => own,
-        };
-        if code.eq_ignore_ascii_case("general") {
-            numfmt::general_into(v, out);
-            return;
+            (StyleFmt::Compiled(compiled), _) => {
+                let Ok(v) = raw.trim().parse::<f64>() else {
+                    out.push_str(raw);
+                    return false;
+                };
+                out.push_str(&numfmt::format_compiled(v, compiled, self.date1904));
+                false
+            }
+            (StyleFmt::General, Some(id)) => {
+                let code = code_of(&self.custom, id);
+                if code.eq_ignore_ascii_case("general") {
+                    if numfmt::general_str_into(raw, out) {
+                        return true;
+                    }
+                    let Ok(v) = raw.trim().parse::<f64>() else {
+                        out.push_str(raw);
+                        return false;
+                    };
+                    numfmt::general_into(v, out);
+                    return true;
+                }
+                let Ok(v) = raw.trim().parse::<f64>() else {
+                    out.push_str(raw);
+                    return false;
+                };
+                let cached = self.pivot_compiled.borrow().get(&id).cloned();
+                let compiled = cached.unwrap_or_else(|| {
+                    let c = std::rc::Rc::new(numfmt::compile(&code));
+                    self.pivot_compiled.borrow_mut().insert(id, c.clone());
+                    c
+                });
+                out.push_str(&numfmt::format_compiled(v, &compiled, self.date1904));
+                false
+            }
         }
-        let cached = self.compiled.borrow().get(code).cloned();
-        let compiled = cached.unwrap_or_else(|| {
-            let c = std::rc::Rc::new(numfmt::compile(code));
-            self.compiled
-                .borrow_mut()
-                .insert(code.to_string(), c.clone());
-            c
-        });
-        out.push_str(&numfmt::format_compiled(v, &compiled, self.date1904));
     }
 }
 
@@ -72,21 +130,27 @@ fn code_of(custom: &HashMap<u32, String>, id: u32) -> String {
 pub(crate) fn convert(zip: &Zip<'_>, opts: &Options<'_>) -> Result<Converted, Error> {
     let main = opc::main_part(zip, "xl/workbook.xml")?;
     let xml = zip
-        .read_text(&main)?
+        .read_text_cow(&main)?
         .ok_or_else(|| Error::Malformed("no xl/workbook.xml".into()))?;
     let rels = Rels::of(zip, &main)?;
     let (sheets, date1904) = workbook(&xml)?;
     let shared = match rels.first("sharedStrings") {
         Some(r) => zip
-            .read_text(&r.target)?
+            .read_text_cow(&r.target)?
             .map(|x| shared_strings(&x))
             .transpose()?
-            .unwrap_or_default(),
-        None => Vec::new(),
+            .unwrap_or(SharedStrings {
+                text: String::new(),
+                entries: Vec::new(),
+            }),
+        None => SharedStrings {
+            text: String::new(),
+            entries: Vec::new(),
+        },
     };
-    let (formats, custom) = match rels.first("styles") {
+    let (styles, custom) = match rels.first("styles") {
         Some(r) => zip
-            .read_text(&r.target)?
+            .read_text_cow(&r.target)?
             .map(|x| cell_formats(&x))
             .transpose()?
             .unwrap_or_default(),
@@ -94,10 +158,10 @@ pub(crate) fn convert(zip: &Zip<'_>, opts: &Options<'_>) -> Result<Converted, Er
     };
     let book = Book {
         shared,
-        formats,
+        styles,
         custom,
         date1904,
-        compiled: Default::default(),
+        pivot_compiled: Default::default(),
     };
 
     let mut out = Converted::default();
@@ -107,9 +171,9 @@ pub(crate) fn convert(zip: &Zip<'_>, opts: &Options<'_>) -> Result<Converted, Er
         check_deadline(opts)?;
         blocks.push(Block::Heading(2, escape(name)));
         let Some(rel) = rels.get(rid).filter(|r| r.kind == "worksheet") else {
-            continue; // 图表工作表、对话框工作表没有单元格
+            continue;
         };
-        let Some(sx) = zip.read_text(&rel.target)? else {
+        let Some(sx) = zip.read_text_cow(&rel.target)? else {
             continue;
         };
         let pivots = pivot::areas(zip, &rel.target)?;
@@ -147,21 +211,23 @@ pub(crate) fn workbook(xml: &str) -> Result<(Vec<(String, String)>, bool), Error
     Ok((sheets, date1904))
 }
 
-/// sharedStrings.xml：每个 `si` 的文字（富文本各段拼起来，注音 `rPh` 不要）。
-fn shared_strings(xml: &str) -> Result<Vec<String>, Error> {
-    let mut out = Vec::new();
+/// sharedStrings.xml：每个 `si` 的文字（富文本各段拼起来，注音 `rPh` 不要），一次性预归一化进连续缓冲。
+fn shared_strings(xml: &str) -> Result<SharedStrings, Error> {
+    let mut text = String::with_capacity(xml.len() / 3);
+    let mut entries = Vec::new();
+    let mut raw_buf = String::new();
     let mut r = Reader::new(xml);
     while let Some(t) = r.next()? {
         let Tok::Start(name, _) = t else { continue };
         if local_name(name) != "si" {
             continue;
         }
-        let mut s = String::new();
+        raw_buf.clear();
         let mut depth = 1;
         while let Some(t) = r.next()? {
             match t {
                 Tok::Start(n, _) => match local_name(n) {
-                    "t" => s.push_str(&r.text_until_end()?),
+                    "t" => r.text_until_end_into(&mut raw_buf)?,
                     "rPh" | "phoneticPr" => r.skip()?,
                     _ => depth += 1,
                 },
@@ -174,13 +240,20 @@ fn shared_strings(xml: &str) -> Result<Vec<String>, Error> {
                 Tok::Text(_) => {}
             }
         }
-        out.push(s);
+        let raw_len = raw_buf.len() as u32;
+        let non_empty = !raw_buf.trim().is_empty();
+        let start = text.len() as u32;
+        if non_empty {
+            cell_into(&mut text, &raw_buf);
+        }
+        let end = text.len() as u32;
+        entries.push((start, end, raw_len, non_empty));
     }
-    Ok(out)
+    Ok(SharedStrings { text, entries })
 }
 
-/// styles.xml：每个单元格格式（cellXfs/xf）对应的格式代码，以及自定义格式表。
-fn cell_formats(xml: &str) -> Result<(Vec<String>, HashMap<u32, String>), Error> {
+/// styles.xml：每个单元格格式（cellXfs/xf）直接预编译为 `StyleFmt`，以及自定义格式表。
+fn cell_formats(xml: &str) -> Result<(Vec<StyleFmt>, HashMap<u32, String>), Error> {
     let mut custom: HashMap<u32, String> = HashMap::new();
     let mut ids = Vec::new();
     let mut in_xfs = false;
@@ -211,8 +284,18 @@ fn cell_formats(xml: &str) -> Result<(Vec<String>, HashMap<u32, String>), Error>
             _ => {}
         }
     }
-    let formats = ids.into_iter().map(|id| code_of(&custom, id)).collect();
-    Ok((formats, custom))
+    let styles = ids
+        .into_iter()
+        .map(|id| {
+            let code = code_of(&custom, id);
+            if code.eq_ignore_ascii_case("general") {
+                StyleFmt::General
+            } else {
+                StyleFmt::Compiled(numfmt::compile(&code))
+            }
+        })
+        .collect();
+    Ok((styles, custom))
 }
 
 #[cfg(test)]
@@ -268,7 +351,6 @@ mod tests {
 
     #[test]
     fn hidden_rows_and_columns_are_left_out() {
-        // 解析器不管 cols 写在哪一层，测试里直接放进 sheetData
         let s = r#"<cols><col min="2" max="2" hidden="1"/></cols>
 <row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><v>3</v></c></row>
 <row r="2" hidden="1"><c r="A2"><v>4</v></c></row><row r="3"><c r="A3"><v>5</v></c></row>"#;
@@ -279,7 +361,6 @@ mod tests {
 
     #[test]
     fn huge_and_sparse_sheets_are_capped() {
-        // 一个单元格放在 XFD1048576：范围巨大但只有两个值，按上限截掉并警告，不分配整张表
         let s = r#"<row r="1"><c r="A1"><v>1</v></c></row><row r="1048576"><c r="XFD1048576"><v>2</v></c></row>"#;
         let bytes = xlsx(&[("Wide", s)], "", "<styleSheet/>");
         let got = crate::convert(&bytes, crate::Format::Xlsx, &Options::default()).unwrap();
@@ -353,5 +434,72 @@ mod tests {
             peak < 4 << 20,
             "shared string amplification peaked at {peak} bytes"
         );
+    }
+
+    #[test]
+    fn matula_general_fast_path_matches_f64_general_exactly() {
+        let cases = [
+            "0",
+            "-0",
+            "+0",
+            "0.000",
+            "-0.00",
+            "000123.4500",
+            "1",
+            "-1",
+            "42",
+            "3.1415926535897",
+            "0.25",
+            "0.50",
+            "12345678901234",
+            "-12345678901234",
+            "99999999999999",
+            "0.00000123456789",
+            "0.000000001",
+            "0.0000000001",
+            "1000000000000000",
+            "999999999999999",
+            "1e5",
+            "1.23E-10",
+            " 12.50 ",
+            "-0.00001",
+            "0.10000000000000",
+        ];
+        for s in cases {
+            let mut fast = String::new();
+            if numfmt::general_str_into(s, &mut fast) {
+                let mut ref_out = String::new();
+                let v: f64 = s.trim().parse().unwrap();
+                numfmt::general_into(v, &mut ref_out);
+                assert_eq!(fast, ref_out, "mismatch on {s:?}");
+            }
+        }
+        // 伪随机 1..14 位有效数字小数全面对拍
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        for _ in 0..20_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let neg = (seed & 1) != 0;
+            let n = (seed >> 1) % 99_999_999_999_999; // <= 14 digits
+            let scale = ((seed >> 48) % 6) as usize;
+            let raw = if scale == 0 {
+                format!("{}{n}", if neg { "-" } else { "" })
+            } else {
+                let div = 10u64.pow(scale as u32);
+                format!(
+                    "{}{}.{:0scale$}",
+                    if neg { "-" } else { "" },
+                    n / div,
+                    n % div
+                )
+            };
+            let mut fast = String::new();
+            if numfmt::general_str_into(&raw, &mut fast) {
+                let mut ref_out = String::new();
+                numfmt::general_into(raw.parse::<f64>().unwrap(), &mut ref_out);
+                assert_eq!(fast, ref_out, "random mismatch on {raw:?}");
+            }
+        }
     }
 }
